@@ -161,6 +161,10 @@ OTF_EXPECTED_PRE_OTF_TIME = OTF_MIN_SEND_LEAD + OTF_RAMP_TIME + OTF_SETTLE_TIME 
 # [sec] a running tracking path at the PRETP position is kept only if it runs
 # at least this much longer
 OTF_PRE_KEEP_MIN_REMAINING = 60.0
+# [sec] ... and only if it starts at most this much later. A preset path still
+# in its lead (>= 9.8 s, the telescope stands) is replaced by the PRETP
+# move-to, which moves at once.
+OTF_PRE_KEEP_MAX_START_DELAY = 2.0
 # tel_error if the OTF path could not be sent in time for T0
 TEL_ERROR_OTF_TOO_LATE = 2
 
@@ -539,6 +543,15 @@ class KOSMA_translator:
         # KOSMA_tel2obs.set is written, also before any command was recorded in
         # last_payload (slew before the first path, first path failed)
         self.cookie_reported = False
+        # Guards the handshake state above together with last_payload /
+        # last_obs2tel. The command and main threads change them under it
+        # (_return_cookie, _fail_path, _keep_last_command and the recording of
+        # an accepted command), and the background thread evaluates each status
+        # under it. Without it a status could report the new cookie with
+        # tel_on_track evaluated for the previous command (a stale "Y" while the
+        # telescope starts to slew). Reentrant: a caller recording an accepted
+        # command holds it around _return_cookie.
+        self._handshake_lock = threading.RLock()
 
         # --- commands (main thread / command thread) ---------------------------
         self._command_thread = None
@@ -837,6 +850,9 @@ class KOSMA_translator:
         PRETP: if the running tracking path is at the same position (the ON
         preset of control_tel at the line start, nextflg=Y), keep it and return
         the cookie at once. The OTF path (OTFTP) then starts from there.
+        A path that starts more than OTF_PRE_KEEP_MAX_START_DELAY from now is
+        not kept: waiting for the rest of its lead is slower than the PRETP
+        move-to (_send_pre_otf), which aborts it and moves at once.
         Returns True if the path is kept.
         """
         if self.last_payload is None or self.last_obs2tel is None or self.tel_path_failed:
@@ -853,8 +869,16 @@ class KOSMA_translator:
                for k in self.PRE_OTF_SAME_POSITION_KEYS):
             return False
         if not horizon_source:
+            now = time.time()
             last_end_time = self.last_payload["start_time"] + self.last_payload["points"][-1][0]
-            if last_end_time - time.time() < OTF_PRE_KEEP_MIN_REMAINING:
+            if last_end_time - now < OTF_PRE_KEEP_MIN_REMAINING:
+                return False
+            start_delay = self.last_payload["start_time"] - now
+            if start_delay > OTF_PRE_KEEP_MAX_START_DELAY:
+                self.log.info(
+                    f"PRETP: running path at its position starts only in {start_delay:.1f} s "
+                    f"(> {OTF_PRE_KEEP_MAX_START_DELAY} s), moving to the run-up point instead"
+                )
                 return False
 
         self._keep_last_command("PRETP at the position of the running path, path kept")
@@ -866,17 +890,18 @@ class KOSMA_translator:
         already running on TCS.
         """
         cookie = self.next_tel_return_cookie
-        self.last_obs2tel = self.obs2tel
-        # on_track_not_before is kept: if the path has not started yet,
-        # tel_on_track stays "N" until it has
         self.log.info(f"{reason}, returning cookie {cookie}")
-        self.otf_scan_window = None
-        self.slew_target = None
-        self.cookie_reported = True
-        self.old_tel_return_cookie = self.tel_return_cookie
-        self.tel_return_cookie = cookie
-        self.tel_lost_track = "N"    # initialize for the new cookie
-        self.tel_was_on_track = False
+        with self._handshake_lock:
+            self.last_obs2tel = self.obs2tel
+            # on_track_not_before is kept: if the path has not started yet,
+            # tel_on_track stays "N" until it has
+            self.otf_scan_window = None
+            self.slew_target = None
+            self.cookie_reported = True
+            self.old_tel_return_cookie = self.tel_return_cookie
+            self.tel_return_cookie = cookie
+            self.tel_lost_track = "N"    # initialize for the new cookie
+            self.tel_was_on_track = False
 
     def start_command(self, send=None):
         """
@@ -951,11 +976,14 @@ class KOSMA_translator:
         response_pointing = self.ocs.get_dataset("CmdPointingCorrection")
         self._check_acu_refraction(response_pointing)
 
-        input_dict = self._build_tel2obs_params(response, response_pointing)
-        # KOSMA_ccdpos.sim is only for optical / infrared camera observations
-        ccd_input_dict = None
-        if self.obs2tel["obs_wavelength"] < SUBMM_MIN_WAVELENGTH:
-            ccd_input_dict = self._build_ccdpos_params(input_dict, response_pointing)
+        # one consistent handshake state for the whole status (no OCS request
+        # under the lock: it would hold up the command thread)
+        with self._handshake_lock:
+            input_dict = self._build_tel2obs_params(response, response_pointing)
+            # KOSMA_ccdpos.sim is only for optical / infrared camera observations
+            ccd_input_dict = None
+            if self.obs2tel["obs_wavelength"] < SUBMM_MIN_WAVELENGTH:
+                ccd_input_dict = self._build_ccdpos_params(input_dict, response_pointing)
 
         return input_dict, ccd_input_dict
 
@@ -1000,7 +1028,8 @@ class KOSMA_translator:
 
         # on_track_not_before, otf_scan_window and slew_target are set by the
         # command thread (otf_scan_window and slew_target are also reset by the
-        # main thread in _keep_last_command); read them once here
+        # main thread in _keep_last_command). The caller holds _handshake_lock,
+        # so they belong to the same command as tel_return_cookie below.
         otf_scan_window = self.otf_scan_window
         on_track_not_before = self.on_track_not_before
         slew_target = self.slew_target
@@ -1492,14 +1521,16 @@ class KOSMA_translator:
             self.last_aborted = False
             # Bookkeeping only (not sent): the ACU starts moving on receipt
             # and holds the position, so the commanded position is constant.
-            self.last_payload = {
-                "type": "move_to",
-                "start_time": time.time(),
-                "coordsys": "Horizon",
-                "points": [[0.0, cmd_az, cmd_el, 0.0, 0.0]],
-            }
-            self.last_obs2tel = obs2tel
-            self._return_cookie(cookie, self.last_payload["start_time"])
+            # Recorded together with the cookie (see _handshake_lock).
+            with self._handshake_lock:
+                self.last_payload = {
+                    "type": "move_to",
+                    "start_time": time.time(),
+                    "coordsys": "Horizon",
+                    "points": [[0.0, cmd_az, cmd_el, 0.0, 0.0]],
+                }
+                self.last_obs2tel = obs2tel
+                self._return_cookie(cookie, self.last_payload["start_time"])
 
     def _send_path(self, cookie):
         """
@@ -1715,12 +1746,14 @@ class KOSMA_translator:
                 self.log.info(f"scan_pattern accepted: {body}")
                 self._save_payload(payload, "track")
                 self.last_aborted = False
-                # "type" only for bookkeeping, not part of the payload sent to TCS
-                self.last_payload = {**payload, "type": "path"}
-                self.last_obs2tel = obs2tel
-                # Until start_time the ACU still holds the previous target:
-                # tel_on_track stays "N" until then.
-                self._return_cookie(cookie, payload["start_time"])
+                # "type" only for bookkeeping, not part of the payload sent to
+                # TCS. Recorded together with the cookie (see _handshake_lock).
+                with self._handshake_lock:
+                    self.last_payload = {**payload, "type": "path"}
+                    self.last_obs2tel = obs2tel
+                    # Until start_time the ACU still holds the previous target:
+                    # tel_on_track stays "N" until then.
+                    self._return_cookie(cookie, payload["start_time"])
         except Exception as e:
             self.log.error(f"Track error: {e}")
             self._fail_path(cookie, 1)
@@ -1933,10 +1966,12 @@ class KOSMA_translator:
         self.log.info(f"OTF scan_pattern accepted: {body}")
         self._save_payload(payload, "OTF")
         self.last_aborted = False
-        # "type" only for bookkeeping, not part of the payload sent to TCS
-        self.last_payload = {**payload, "type": "otf"}
-        self.last_obs2tel = obs2tel
-        self._return_cookie(cookie, t0, otf_scan_window=(t0, t0 + duration))
+        # "type" only for bookkeeping, not part of the payload sent to TCS.
+        # Recorded together with the cookie (see _handshake_lock).
+        with self._handshake_lock:
+            self.last_payload = {**payload, "type": "otf"}
+            self.last_obs2tel = obs2tel
+            self._return_cookie(cookie, t0, otf_scan_window=(t0, t0 + duration))
 
     def _otf_lead_ok(self, cookie, path_start):
         """
@@ -2268,17 +2303,18 @@ class KOSMA_translator:
             # superseded by a newer obs2tel; its own thread returns the new cookie
             self.log.info(f"Command for cookie {cookie} superseded, failure not reported")
             return
-        self.otf_scan_window = None
-        self.slew_target = None
-        self.tel_error = error
-        self.tel_path_failed = True
-        self.cookie_reported = True
-        # the cookie may already be returned (failure after an accepted slew)
-        if cookie != self.tel_return_cookie:
-            self.old_tel_return_cookie = self.tel_return_cookie
-            self.tel_return_cookie = cookie
-        self.tel_lost_track = lost_track
-        self.tel_was_on_track = False
+        with self._handshake_lock:
+            self.otf_scan_window = None
+            self.slew_target = None
+            self.tel_error = error
+            self.tel_path_failed = True
+            self.cookie_reported = True
+            # the cookie may already be returned (failure after an accepted slew)
+            if cookie != self.tel_return_cookie:
+                self.old_tel_return_cookie = self.tel_return_cookie
+                self.tel_return_cookie = cookie
+            self.tel_lost_track = lost_track
+            self.tel_was_on_track = False
 
     def _return_cookie(self, cookie, on_track_not_before, otf_scan_window=None,
                        slew_target=None):
@@ -2309,19 +2345,19 @@ class KOSMA_translator:
             self.log.info(f"Command for cookie {cookie} superseded, cookie not returned")
             return
         self.log.info(f"returning cookie {cookie}")
-        # set before the cookie: the status of the new cookie uses the new
-        # window and slew target
-        self.otf_scan_window = otf_scan_window
-        self.slew_target = slew_target
-        self.cookie_reported = True
-        if cookie != self.tel_return_cookie:
-            self.old_tel_return_cookie = self.tel_return_cookie
-            self.tel_return_cookie = cookie
-        self.on_track_not_before = on_track_not_before
-        self.tel_lost_track = "N"    # initialize for the new cookie
-        self.tel_was_on_track = False
-        self.tel_error = 0
-        self.tel_path_failed = False
+        # all at once for the status thread (see _handshake_lock)
+        with self._handshake_lock:
+            self.otf_scan_window = otf_scan_window
+            self.slew_target = slew_target
+            self.cookie_reported = True
+            if cookie != self.tel_return_cookie:
+                self.old_tel_return_cookie = self.tel_return_cookie
+                self.tel_return_cookie = cookie
+            self.on_track_not_before = on_track_not_before
+            self.tel_lost_track = "N"    # initialize for the new cookie
+            self.tel_was_on_track = False
+            self.tel_error = 0
+            self.tel_path_failed = False
 
     # =======================================================================
     # Coordinates and refraction (command thread and background thread)
