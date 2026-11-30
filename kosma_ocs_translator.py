@@ -145,7 +145,7 @@ PAYLOAD_FILE_FORMAT = "path_{start_time:.3f}_{kind}.json"
 # [sec] before T0 the speed along the scan rises from 0 (relative to the sky) to
 # the scan speed with a smoothstep profile (zero acceleration at both ends).
 # Run-up length = scan speed * OTF_RAMP_TIME / 2.
-OTF_RAMP_TIME = 1.5
+OTF_RAMP_TIME = PATH_TIME_STEP * 5
 # [sec] tracking of the run-up point before the ramp
 OTF_SETTLE_TIME = 0.0
 # [sec] smoothstep deceleration after T0 + D; 0: the path ends at T0 + D
@@ -513,7 +513,7 @@ class KOSMA_translator:
         # telescope is still on the previous target and would give a stale "Y".
         # [unix sec] tel_on_track is "N" for ACU status times before this, i.e. the
         # path start_time (inf while slewing to the start of a path not sent yet).
-        # No margin: the ACU and this host are NTP synchronized, and settling onto
+        # No margin: the ACU and this host are NTP/PTP synchronized, and settling onto
         # the path is handled by tel_was_on_track.
         self.on_track_not_before = -np.inf
         self._logged_on_track_not_before = -np.inf   # log "path started" once
