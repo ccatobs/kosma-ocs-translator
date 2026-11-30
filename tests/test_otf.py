@@ -125,13 +125,17 @@ def test_pretp_keeps_running_path_at_same_position(translator_factory, tmp_path,
         assert t.tel_return_cookie == 1
 
 
-@pytest.mark.parametrize("setup", ["ended_soon", "move_to", "otf", "failed", "aborted"])
+@pytest.mark.parametrize("setup", ["ended_soon", "not_started", "move_to", "otf", "failed",
+                                   "aborted"])
 def test_pretp_does_not_keep(translator_factory, tmp_path, setup):
     on_preset = {**OTF_LINE, "obs_otf_mode": "N", "obs_lam_vel": 0.0, "obs_bet_vel": 0.0}
     t = translator_factory(obs2tel_overrides=on_preset)
     t.last_payload["start_time"] = time.time() - 5.0
     if setup == "ended_soon":
         t.last_payload["start_time"] = time.time() - 600 + kot.OTF_PRE_KEEP_MIN_REMAINING / 2
+    elif setup == "not_started":
+        # preset path still in its lead: the move-to is faster
+        t.last_payload["start_time"] = time.time() + kot.OTF_PRE_KEEP_MAX_START_DELAY + 6.0
     elif setup == "failed":
         t.tel_path_failed = True
     elif setup == "aborted":
@@ -144,6 +148,49 @@ def test_pretp_does_not_keep(translator_factory, tmp_path, setup):
     t.process_obs2tel()
 
     t.start_command.assert_called_once_with(t._send_pre_otf)
+
+
+def test_pretp_keeps_path_starting_soon(translator_factory, tmp_path):
+    on_preset = {**OTF_LINE, "obs_otf_mode": "N", "obs_lam_vel": 0.0, "obs_bet_vel": 0.0}
+    t = translator_factory(obs2tel_overrides=on_preset)
+    t.last_payload["start_time"] = time.time() + kot.OTF_PRE_KEEP_MAX_START_DELAY / 2
+    t.start_command = MagicMock()
+    _set_obs2tel(t, tmp_path, 2, **OTF_LINE, obs_track_duration=0)
+
+    assert t.process_obs2tel() is True
+
+    assert not t.start_command.called
+    assert t.tel_return_cookie == 2
+
+
+@pytest.mark.parametrize("changes,reused", [
+    pytest.param({}, True, id="same_velocity"),
+    # otf_server presets the next line with the velocity of the line before
+    pytest.param({"obs_lam_vel": 0.0, "obs_bet_vel": 100.0}, False, id="other_velocity"),
+])
+def test_pretp_reuses_move_to_of_pretp_preset(translator_factory, tmp_path, changes, reused):
+    """
+    tp_server (after the OFF) and otf_server (after an OTF line) preset the
+    next line as PRETP (CCAT): its move-to to the run-up point is kept for
+    the PRETP of otf_server if the velocity is the same. Otherwise the
+    run-up point differs and a new move-to corrects it.
+    """
+    pretp = {**OTF_LINE, "obs_track_duration": 0}
+    t = translator_factory(obs2tel_overrides=pretp)
+    t.last_payload["type"] = "move_to"
+    t.last_payload["start_time"] = time.time() - 3.0
+    t.tel_return_cookie = 1
+    t.start_command = MagicMock()
+    _set_obs2tel(t, tmp_path, 2, **{**pretp, **changes})
+
+    assert t.process_obs2tel() is True
+
+    if reused:
+        assert not t.start_command.called
+        assert t.tel_return_cookie == 2
+    else:
+        t.start_command.assert_called_once_with(t._send_pre_otf)
+        assert t.tel_return_cookie == 1
 
 
 def test_pattern_mode_not_implemented(translator_factory, tmp_path):
