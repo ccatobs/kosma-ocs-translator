@@ -494,7 +494,7 @@ class KOSMA_translator:
         if payload_dir is not None:
             os.makedirs(payload_dir, exist_ok=True)
             self.log.info(f"Saving accepted path payloads to {payload_dir}")
-        # [sec] length of a path sent to TCS (and of the move-to bookkeeping payload)
+        # [sec] length of a tracking path sent to TCS
         self.track_duration = 600
         # [sec] minimum remaining time of the last path to keep it for a new obs2tel
         # commanding the same target (see reuse_last_command)
@@ -963,6 +963,21 @@ class KOSMA_translator:
         """
         Derive the KOSMA_tel2obs parameter dictionary from a single ACU status
         response and the pointing corrections (dataset CmdPointingCorrection).
+
+        Parameters
+        ----------
+        response : dict
+            ACU status (ocs.get_status): time, current position and velocity
+        response_pointing : dict
+            Dataset CmdPointingCorrection (ocs.get_dataset): pointing
+            corrections subtracted from the ACU position
+
+        Returns
+        -------
+        input_dict : dict
+            Values for the tel2obs template (tel_* plus timestamp, timestring,
+            host_pid). Also tel_vel_elv_cmd and slewing, which are not in
+            KOSMA_tel2obs.set but used by _build_ccdpos_params.
         """
         input_dict = {}
 
@@ -1161,8 +1176,19 @@ class KOSMA_translator:
     def _build_ccdpos_params(self, input_dict: dict, response_pointing: dict) -> dict:
         """
         Derive the KOSMA_ccdpos.sim parameter dictionary.
-        Reuses tel_azm_cmd / tel_elv_cmd from the already-computed input_dict,
-        as well as timestamp and timestring
+
+        Parameters
+        ----------
+        input_dict : dict
+            Result of _build_tel2obs_params for the same status
+        response_pointing : dict
+            Dataset CmdPointingCorrection (ocs.get_dataset): pointing
+            corrections subtracted from the ACU position
+
+        Returns
+        -------
+        ccd_input_dict : dict
+            Values for the ccdpos.sim template
         """
         spem_azm = response_pointing["SPEM correction AZ"]
         spem_elv = response_pointing["SPEM correction EL"]
@@ -1260,6 +1286,11 @@ class KOSMA_translator:
         Thread target: send(cookie), default _send_track. Any unexpected
         exception fails the path, so that the cookie is still returned to the
         observer.
+
+        Parameters
+        ----------
+        send : callable, optional
+            send(cookie) computes and sends the command (default _send_track)
         """
         if send is None:
             send = self._send_track
@@ -1339,7 +1370,6 @@ class KOSMA_translator:
         cmd_coord_sys_on = obs2tel["obs_coord_sys_on"]
         focal_plane_az, focal_plane_el = obs2tel["obs_x_focal_plane"], obs2tel["obs_y_focal_plane"]
         if_extended = obs2tel["obs_extended_elevation_range"] == "Y"
-        track_duration = self.track_duration  # seconds
 
         coord = self._offset_horizon_source(
             obs2tel, self._altaz_frame(Time.now()),
@@ -1360,7 +1390,7 @@ class KOSMA_translator:
         else:
             cmd_az = coord.az.deg
             cmd_el = coord.alt.deg
-        self._send_move_to_azel(cookie, cmd_az, cmd_el, obs2tel, track_duration)
+        self._send_move_to_azel(cookie, cmd_az, cmd_el, obs2tel)
 
     def _offset_horizon_source(self, obs2tel, altaz_frame, lam_del, bet_del):
         """
@@ -1410,15 +1440,31 @@ class KOSMA_translator:
                 ).transform_to(altaz_frame)
         return coord
 
-    def _send_move_to_azel(self, cookie, cmd_az, cmd_el, obs2tel, track_duration):
+    def _send_move_to_azel(self, cookie, cmd_az, cmd_el, obs2tel):
         """
         Abort the previous command if needed and command a move-to to (cmd_az,
-        cmd_el) [deg, Horizon, as sent to TCS]. On acceptance, record a constant
-        bookkeeping payload of track_duration seconds and return the cookie,
+        cmd_el) [deg, Horizon, as sent to TCS]. On acceptance, record a
+        one-point bookkeeping payload at this position and return the cookie,
         with tel_on_track evaluated against this position from now on.
+
+        The move-to has no end: the ACU holds the position until the next
+        command. Readers of last_payload therefore do not use an end time for
+        "move_to" (reuse_last_command, keep_path_for_pre_otf, _abort_previous),
+        and np.interp in _build_tel2obs_params returns the single point for
+        any time.
 
         Parameters
         ----------
+        cookie : int
+            obs_cookie of the obs2tel the move-to is sent for. It is reported
+            back to KOSMA as tel_return_cookie: on acceptance by _return_cookie,
+            on failure (abort or rejection) by _fail_path with tel_error set.
+            Not reported if the command is superseded by a newer obs2tel.
+        cmd_az : float
+            Commanded azimuth [deg, Horizon, as sent to TCS]
+        cmd_el : float
+            Commanded elevation [deg, Horizon, as sent to TCS; over the top in
+            the extended range]
         obs2tel : dict
             obs2tel the move-to is sent for (recorded as last_obs2tel)
         """
@@ -1448,8 +1494,7 @@ class KOSMA_translator:
                 "type": "move_to",
                 "start_time": time.time(),
                 "coordsys": "Horizon",
-                "points": [[0.0, cmd_az, cmd_el, 0.0, 0.0],
-                           [float(track_duration), cmd_az, cmd_el, 0.0, 0.0]],
+                "points": [[0.0, cmd_az, cmd_el, 0.0, 0.0]],
             }
             self.last_obs2tel = obs2tel
             self._return_cookie(cookie, self.last_payload["start_time"])
@@ -1564,8 +1609,22 @@ class KOSMA_translator:
     def _send_path_target(self, cookie, target, track_duration, obs2tel):
         """
         Compute the tracking path for target, slew to its start first if the
-        telescope is far from it, and send it (see _send_path). obs2tel is the
-        one the path is sent for (recorded as last_obs2tel).
+        telescope is far from it, and send it (see _send_path).
+
+        Parameters
+        ----------
+        cookie : int
+            obs_cookie of the obs2tel the path is sent for. It is reported
+            back to KOSMA as tel_return_cookie: on acceptance by _return_cookie,
+            on failure (abort, slew, rejection or an unexpected error) by
+            _fail_path with tel_error set. Not reported if the command is
+            superseded by a newer obs2tel.
+        target : PathTarget
+            Source position and the offsets applied in AltAz
+        track_duration : float
+            Length of the path [sec] (self.track_duration)
+        obs2tel : dict
+            obs2tel the path is sent for (recorded as last_obs2tel)
         """
         # Abort the previous path first, if it has not ended yet.
         # This must come before time_array is built: TCS rejects a path starting
@@ -1762,6 +1821,227 @@ class KOSMA_translator:
         }
         self.log.info(f"payload computed in {time.perf_counter() - t_build:.3f} s")
         return payload
+
+    # -----------------------------------------------------------------------
+    # OTF, obs_otf_mode C (command thread). Pattern mode P is not implemented.
+    #
+    # KOSMA otf_server per scan line (see process_obs2tel):
+    # - PRETP (obs_track_duration = 0, wait=1, obs_start_time is stale): with
+    #   nextflg=Y a tracking path at the same position (line start) is already
+    #   running and kept (keep_path_for_pre_otf). Otherwise _send_pre_otf moves
+    #   to the run-up point.
+    # - OTFTP (obs_track_duration = D > 0, obs_start_time = T0, wait=0, sent
+    #   pre_otf_time before T0): _send_otf_scan aborts the running command and
+    #   sends one path: run-up point, smooth ramp, scan from T0 to T0 + D.
+    # -----------------------------------------------------------------------
+
+    def _send_pre_otf(self, cookie):
+        """
+        PRETP without a running path at its position: move-to the run-up point
+        of the scan, at its az/el expected at the start of the OTF path
+        (T0 ~ now + OTF_EXPECTED_PRE_OTF_TIME). tel_on_track is "Y" once the
+        telescope is there. The ACU reaches the actual path start from there
+        within the path lead.
+        """
+        obs2tel = self.obs2tel
+        self._validate_coord_sys(obs2tel)
+        self._update_refraction_params(obs2tel["obs_wavelength"])
+
+        tau = -(OTF_RAMP_TIME + OTF_SETTLE_TIME)     # path start relative to T0
+        t0 = time.time() + OTF_EXPECTED_PRE_OTF_TIME
+        az, el = self._otf_horizon_positions(
+            obs2tel, t0 + np.array([tau]),
+            _otf_scan_time([tau], 0.0, OTF_RAMP_TIME, OTF_STOP_TIME))
+        cmd_az, cmd_el = float(az[0]), float(el[0])
+        if not (np.isfinite(cmd_az) and np.isfinite(cmd_el)):
+            raise ValueError(f"run-up point not reachable: az={cmd_az}, el={cmd_el}")
+        self.log.info(f"PRETP: move-to the run-up point az={cmd_az:.4f} el={cmd_el:.4f}")
+        self._send_move_to_azel(cookie, cmd_az, cmd_el, obs2tel)
+
+    def _send_otf_scan(self, cookie):
+        """
+        OTFTP: abort the running command and send the OTF path, which passes
+        obs_lam/bet_del at full speed at T0 = obs_start_time and ends at
+        T0 + obs_track_duration (+ OTF_STOP_TIME).
+
+        T0 is fixed by KOSMA (the backend starts at T0). If the path cannot be
+        sent at least OTF_MIN_SEND_LEAD before its start, it is not sent and the
+        cookie is returned with tel_error TEL_ERROR_OTF_TOO_LATE and
+        tel_lost_track "Y".
+        """
+        obs2tel = self.obs2tel
+        self._validate_coord_sys(obs2tel)
+        t0 = float(obs2tel["obs_start_time"])
+        duration = float(obs2tel["obs_track_duration"])
+        self.log.info(
+            f"OTF scan: T0={t0:.3f} (in {t0 - time.time():.3f} s), D={duration} s, "
+            f"del=({obs2tel['obs_lam_del']}, {obs2tel['obs_bet_del']}) arcsec, "
+            f"vel=({obs2tel['obs_lam_vel']}, {obs2tel['obs_bet_vel']}) arcsec/s "
+            f"in {obs2tel['obs_coord_sys_del']}"
+        )
+        if not self._otf_lead_ok(cookie, t0 - (OTF_RAMP_TIME + OTF_SETTLE_TIME)):
+            return
+        self._update_refraction_params(obs2tel["obs_wavelength"])
+
+        # The running command (PRETP path or move-to) is aborted first, so that
+        # the abort does not eat into the lead. The telescope stands until the
+        # path starts.
+        if self._command_stop_event.is_set():
+            self.log.info("Command superseded, previous command not aborted")
+            return
+        if not self._abort_previous(cookie):
+            return
+
+        payload = self._build_otf_payload(obs2tel, t0, duration)
+        if not self._otf_lead_ok(cookie, payload["start_time"]):
+            return
+
+        first_az, first_el = payload["points"][0][1], payload["points"][0][2]
+        current_az, current_el, _, _ = self._acu_position()
+        distance = max(abs(first_az - current_az), abs(first_el - current_el))
+        if distance >= SLEW_BEFORE_PATH_MIN_DIST:
+            # no time for a slew: T0 is fixed
+            self.log.warning(
+                f"telescope at az={current_az:.4f} el={current_el:.4f} is {distance:.3f} deg "
+                f"from the OTF path start az={first_az:.4f} el={first_el:.4f}"
+            )
+
+        if self._command_stop_event.is_set():
+            self.log.info("Command superseded, OTF path not sent")
+            return
+        lead_send = payload["start_time"] - time.time()
+        response = self._scan_pattern_with_retry(
+            payload, busy_timeout=max(lead_send - OTF_MIN_SEND_LEAD, 0.0), retry_interval=0.3)
+        if response is None:
+            self.log.info("Command superseded while TCS was busy, OTF path not sent")
+            return
+        self.log.info(f"OTF path start_time: {_start_time_text(payload['start_time'])}")
+        self.log.info(
+            f"OTF path start lead: {lead_send:.3f} s before send, "
+            f"{payload['start_time'] - time.time():.3f} s after response"
+        )
+        body = _response_body(response)
+        if response.status_code != 200 or body.get("status") != "ok":
+            self.log.error(
+                f"OTF scan_pattern rejected: HTTP {response.status_code}, "
+                f"status={body.get('status')}, message={body.get('message')}"
+            )
+            self._fail_path(cookie, _error_code(response), lost_track="Y")
+            return
+        self.log.info(f"OTF scan_pattern accepted: {body}")
+        self._save_payload(payload, "OTF")
+        self.last_aborted = False
+        # "type" only for bookkeeping, not part of the payload sent to TCS
+        self.last_payload = {**payload, "type": "otf"}
+        self.last_obs2tel = obs2tel
+        self._return_cookie(cookie, t0, otf_scan_window=(t0, t0 + duration))
+
+    def _otf_lead_ok(self, cookie, path_start):
+        """
+        True if a path starting at path_start [unix sec] can still be sent in
+        time. Otherwise fail the OTF scan for cookie and return False.
+        """
+        lead = path_start - time.time()
+        if lead >= OTF_MIN_SEND_LEAD:
+            return True
+        self.log.error(
+            f"OTF path start in {lead:.3f} s < {OTF_MIN_SEND_LEAD} s: not sent "
+            f"(increase pre_otf_time in KOSMA master_parameters)"
+        )
+        self._fail_path(cookie, TEL_ERROR_OTF_TOO_LATE, lost_track="Y")
+        return False
+
+    def _build_otf_payload(self, obs2tel, t0, duration):
+        """
+        OTF path for scan_pattern: points every PATH_TIME_STEP, aligned so that
+        T0 is a point, from T0 - OTF_RAMP_TIME - OTF_SETTLE_TIME (rounded to the
+        step) to T0 + duration + OTF_STOP_TIME (rounded up). Each point is
+        transformed in full (no interpolation), so the ramp is not smoothed away.
+
+        Parameters
+        ----------
+        obs2tel : dict
+            obs2tel of the OTFTP command
+        t0 : float
+            Scan start T0 [unix sec]
+        duration : float
+            Scan duration D [sec]
+
+        Returns
+        -------
+        payload : dict
+            start_time (unix), coordsys and points [[t, az, el, v_az, v_el], ...]
+        """
+        t_build = time.perf_counter()
+        n_before = int(round((OTF_RAMP_TIME + OTF_SETTLE_TIME) / PATH_TIME_STEP))
+        n_after = int(np.ceil((duration + OTF_STOP_TIME) / PATH_TIME_STEP - 1e-9))
+        # at least 3 points for the second-order velocities
+        n_after = max(n_after, 2 - n_before)
+        tau = np.arange(-n_before, n_after + 1) * PATH_TIME_STEP
+        f = _otf_scan_time(tau, duration, OTF_RAMP_TIME, OTF_STOP_TIME)
+        az, el = self._otf_horizon_positions(obs2tel, t0 + tau, f)
+
+        # Azimuth is unwrapped so a 0/360 crossing gets the right velocity, then
+        # wrapped back to [0, 360). NaN (unreachable overtop) would spread
+        # through the unwrap: skip it.
+        if np.all(np.isfinite(az)):
+            az = np.unwrap(az, period=360.0)
+        v_az = np.gradient(az, tau, edge_order=2)
+        v_el = np.gradient(el, tau, edge_order=2)
+        az = np.mod(az, 360.0)
+
+        points = np.column_stack([tau - tau[0], az, el, v_az, v_el])
+        payload = {
+            "start_time": t0 + tau[0],
+            "coordsys": "Horizon",
+            "points": points.tolist(),
+        }
+        self.log.info(
+            f"OTF payload ({len(tau)} points) computed in {time.perf_counter() - t_build:.3f} s"
+        )
+        return payload
+
+    def _otf_horizon_positions(self, obs2tel, times, f):
+        """
+        Az/el of the OTF offset obs_lam/bet_del + obs_lam/bet_vel * f at times.
+        The offset is applied as one sum in obs_coord_sys_del, with
+        obs_true_angle_del, as the backend assigns it to the data.
+
+        Parameters
+        ----------
+        obs2tel : dict
+        times : np.ndarray
+            [unix sec]
+        f : np.ndarray
+            Position along the scan line at times, in seconds of nominal scan
+            speed (see _otf_scan_time)
+
+        Returns
+        -------
+        az, el : np.ndarray
+            [deg] as sent to TCS (over the top in the extended range)
+        """
+        lam_del = obs2tel["obs_lam_del"] + obs2tel["obs_lam_vel"] * np.asarray(f)
+        bet_del = obs2tel["obs_bet_del"] + obs2tel["obs_bet_vel"] * np.asarray(f)
+        altaz_frame = self._altaz_frame(Time(times, format="unix"))
+        if COORD_SYS_MAP[obs2tel["obs_coord_sys_on"]] == "altaz":
+            # HORIZON source: as _send_move_to, at every time
+            altaz = self._offset_horizon_source(obs2tel, altaz_frame, lam_del, bet_del)
+            focal_plane_az = obs2tel["obs_x_focal_plane"]
+            focal_plane_el = obs2tel["obs_y_focal_plane"]
+            if focal_plane_az != 0.0 or focal_plane_el != 0.0:
+                altaz = _apply_offset(altaz, focal_plane_az, focal_plane_el, "Y")
+        else:
+            coord, horizon_offsets = self._offset_source(obs2tel, lam_del, bet_del)
+            altaz = coord.transform_to(altaz_frame)
+            for d_lam, d_bet, true_angle in horizon_offsets:
+                altaz = _apply_offset(altaz, d_lam, d_bet, true_angle)
+        if obs2tel["obs_extended_elevation_range"] == "Y":
+            el, az = get_overtop_altaz_from_nominal(
+                alt_nominal=altaz.alt.deg, az_nominal=altaz.az.deg)
+        else:
+            az, el = altaz.az.deg, altaz.alt.deg
+        return np.asarray(az, dtype=float), np.asarray(el, dtype=float)
 
     # =======================================================================
     # TCS communication (command thread): slew, abort, send with busy retry
@@ -1962,13 +2242,25 @@ class KOSMA_translator:
 
     def _fail_path(self, cookie, error, lost_track="N"):
         """
-        The path for cookie will never start: return the cookie now, flagged
-        as failed, so that the observer does not wait for it.
+        The command (path or move-to) for cookie will never run: report the
+        cookie back to KOSMA as tel_return_cookie now, flagged as failed
+        (tel_error set, tel_on_track "N" via tel_path_failed), so that the
+        observer does not wait for it. The cookie may already have been
+        returned (failure after an accepted slew); it is then kept. Nothing is
+        done if the command is superseded by a newer obs2tel.
 
-        lost_track: tel_lost_track reported for cookie. "Y" for an OTF scan:
-        otf_server does not wait for its cookie (wait=0) and its quality check
-        reads only tel_lost_track (tel_error is just logged), so "Y" is needed
-        to flag the data taken by the backend.
+        Parameters
+        ----------
+        cookie : int
+            obs_cookie of the obs2tel the command was sent for
+        error : int
+            tel_error reported for cookie: the TCS error code of a rejection
+            (_error_code), TEL_ERROR_OTF_TOO_LATE, or 1 for any other failure
+        lost_track : str, optional
+            tel_lost_track reported for cookie, "N" (default) or "Y". "Y" for
+            an OTF scan: otf_server does not wait for its cookie (wait=0) and
+            its quality check reads only tel_lost_track (tel_error is just
+            logged), so "Y" is needed to flag the data taken by the backend.
         """
         if self._command_stop_event.is_set():
             # superseded by a newer obs2tel; its own thread returns the new cookie
@@ -1989,12 +2281,26 @@ class KOSMA_translator:
     def _return_cookie(self, cookie, on_track_not_before, otf_scan_window=None,
                        slew_target=None):
         """
-        The command for cookie is accepted by TCS: return the cookie, with
-        tel_on_track "N" for ACU status times before on_track_not_before [unix sec].
-        otf_scan_window: (T0, T0 + D) [unix sec] for an OTF scan, see
-        self.otf_scan_window.
-        slew_target: (az, el, start) for a slew before the path, see
-        self.slew_target. Any other accepted command clears it.
+        The command for cookie is accepted by TCS: report the cookie back to
+        KOSMA as tel_return_cookie and reset tel_error, tel_lost_track and
+        tel_was_on_track for it. Nothing is done if the command is superseded
+        by a newer obs2tel.
+
+        Parameters
+        ----------
+        cookie : int
+            obs_cookie of the obs2tel the command was sent for
+        on_track_not_before : float
+            [unix sec] tel_on_track is "N" for ACU status times before this,
+            normally the path start_time (inf while slewing to the start of a
+            path not sent yet). See self.on_track_not_before.
+        otf_scan_window : tuple of float, optional
+            (T0, T0 + D) [unix sec] for an OTF scan, see self.otf_scan_window.
+            None (default) for any other command.
+        slew_target : tuple of float, optional
+            (az, el, start) [deg, deg, unix sec] for a slew before the path,
+            see self.slew_target. None (default) for any other command, which
+            clears it.
         """
         if self._command_stop_event.is_set():
             # superseded by a newer obs2tel; its own thread returns the new cookie
@@ -2119,227 +2425,6 @@ class KOSMA_translator:
         AltAz frame at obstime, with refraction if the correction is applied
         """
         return AltAz(obstime=obstime, location=self.location, **self._refraction_params)
-
-    # =======================================================================
-    # OTF, obs_otf_mode C (command thread). Pattern mode P is not implemented.
-    #
-    # KOSMA otf_server per scan line (see process_obs2tel):
-    # - PRETP (obs_track_duration = 0, wait=1, obs_start_time is stale): with
-    #   nextflg=Y a tracking path at the same position (line start) is already
-    #   running and kept (keep_path_for_pre_otf). Otherwise _send_pre_otf moves
-    #   to the run-up point.
-    # - OTFTP (obs_track_duration = D > 0, obs_start_time = T0, wait=0, sent
-    #   pre_otf_time before T0): _send_otf_scan aborts the running command and
-    #   sends one path: run-up point, smooth ramp, scan from T0 to T0 + D.
-    # =======================================================================
-
-    def _send_pre_otf(self, cookie):
-        """
-        PRETP without a running path at its position: move-to the run-up point
-        of the scan, at its az/el expected at the start of the OTF path
-        (T0 ~ now + OTF_EXPECTED_PRE_OTF_TIME). tel_on_track is "Y" once the
-        telescope is there. The ACU reaches the actual path start from there
-        within the path lead.
-        """
-        obs2tel = self.obs2tel
-        self._validate_coord_sys(obs2tel)
-        self._update_refraction_params(obs2tel["obs_wavelength"])
-
-        tau = -(OTF_RAMP_TIME + OTF_SETTLE_TIME)     # path start relative to T0
-        t0 = time.time() + OTF_EXPECTED_PRE_OTF_TIME
-        az, el = self._otf_horizon_positions(
-            obs2tel, t0 + np.array([tau]),
-            _otf_scan_time([tau], 0.0, OTF_RAMP_TIME, OTF_STOP_TIME))
-        cmd_az, cmd_el = float(az[0]), float(el[0])
-        if not (np.isfinite(cmd_az) and np.isfinite(cmd_el)):
-            raise ValueError(f"run-up point not reachable: az={cmd_az}, el={cmd_el}")
-        self.log.info(f"PRETP: move-to the run-up point az={cmd_az:.4f} el={cmd_el:.4f}")
-        self._send_move_to_azel(cookie, cmd_az, cmd_el, obs2tel, self.track_duration)
-
-    def _send_otf_scan(self, cookie):
-        """
-        OTFTP: abort the running command and send the OTF path, which passes
-        obs_lam/bet_del at full speed at T0 = obs_start_time and ends at
-        T0 + obs_track_duration (+ OTF_STOP_TIME).
-
-        T0 is fixed by KOSMA (the backend starts at T0). If the path cannot be
-        sent at least OTF_MIN_SEND_LEAD before its start, it is not sent and the
-        cookie is returned with tel_error TEL_ERROR_OTF_TOO_LATE and
-        tel_lost_track "Y".
-        """
-        obs2tel = self.obs2tel
-        self._validate_coord_sys(obs2tel)
-        t0 = float(obs2tel["obs_start_time"])
-        duration = float(obs2tel["obs_track_duration"])
-        self.log.info(
-            f"OTF scan: T0={t0:.3f} (in {t0 - time.time():.3f} s), D={duration} s, "
-            f"del=({obs2tel['obs_lam_del']}, {obs2tel['obs_bet_del']}) arcsec, "
-            f"vel=({obs2tel['obs_lam_vel']}, {obs2tel['obs_bet_vel']}) arcsec/s "
-            f"in {obs2tel['obs_coord_sys_del']}"
-        )
-        if not self._otf_lead_ok(cookie, t0 - (OTF_RAMP_TIME + OTF_SETTLE_TIME)):
-            return
-        self._update_refraction_params(obs2tel["obs_wavelength"])
-
-        # The running command (PRETP path or move-to) is aborted first, so that
-        # the abort does not eat into the lead. The telescope stands until the
-        # path starts.
-        if self._command_stop_event.is_set():
-            self.log.info("Command superseded, previous command not aborted")
-            return
-        if not self._abort_previous(cookie):
-            return
-
-        payload = self._build_otf_payload(obs2tel, t0, duration)
-        if not self._otf_lead_ok(cookie, payload["start_time"]):
-            return
-
-        first_az, first_el = payload["points"][0][1], payload["points"][0][2]
-        current_az, current_el, _, _ = self._acu_position()
-        distance = max(abs(first_az - current_az), abs(first_el - current_el))
-        if distance >= SLEW_BEFORE_PATH_MIN_DIST:
-            # no time for a slew: T0 is fixed
-            self.log.warning(
-                f"telescope at az={current_az:.4f} el={current_el:.4f} is {distance:.3f} deg "
-                f"from the OTF path start az={first_az:.4f} el={first_el:.4f}"
-            )
-
-        if self._command_stop_event.is_set():
-            self.log.info("Command superseded, OTF path not sent")
-            return
-        lead_send = payload["start_time"] - time.time()
-        response = self._scan_pattern_with_retry(
-            payload, busy_timeout=max(lead_send - OTF_MIN_SEND_LEAD, 0.0), retry_interval=0.3)
-        if response is None:
-            self.log.info("Command superseded while TCS was busy, OTF path not sent")
-            return
-        self.log.info(f"OTF path start_time: {_start_time_text(payload['start_time'])}")
-        self.log.info(
-            f"OTF path start lead: {lead_send:.3f} s before send, "
-            f"{payload['start_time'] - time.time():.3f} s after response"
-        )
-        body = _response_body(response)
-        if response.status_code != 200 or body.get("status") != "ok":
-            self.log.error(
-                f"OTF scan_pattern rejected: HTTP {response.status_code}, "
-                f"status={body.get('status')}, message={body.get('message')}"
-            )
-            self._fail_path(cookie, _error_code(response), lost_track="Y")
-            return
-        self.log.info(f"OTF scan_pattern accepted: {body}")
-        self._save_payload(payload, "OTF")
-        self.last_aborted = False
-        # "type" only for bookkeeping, not part of the payload sent to TCS
-        self.last_payload = {**payload, "type": "otf"}
-        self.last_obs2tel = obs2tel
-        self._return_cookie(cookie, t0, otf_scan_window=(t0, t0 + duration))
-
-    def _otf_lead_ok(self, cookie, path_start):
-        """
-        True if a path starting at path_start [unix sec] can still be sent in
-        time. Otherwise fail the OTF scan for cookie and return False.
-        """
-        lead = path_start - time.time()
-        if lead >= OTF_MIN_SEND_LEAD:
-            return True
-        self.log.error(
-            f"OTF path start in {lead:.3f} s < {OTF_MIN_SEND_LEAD} s: not sent "
-            f"(increase pre_otf_time in KOSMA master_parameters)"
-        )
-        self._fail_path(cookie, TEL_ERROR_OTF_TOO_LATE, lost_track="Y")
-        return False
-
-    def _build_otf_payload(self, obs2tel, t0, duration):
-        """
-        OTF path for scan_pattern: points every PATH_TIME_STEP, aligned so that
-        T0 is a point, from T0 - OTF_RAMP_TIME - OTF_SETTLE_TIME (rounded to the
-        step) to T0 + duration + OTF_STOP_TIME (rounded up). Each point is
-        transformed in full (no interpolation), so the ramp is not smoothed away.
-
-        Parameters
-        ----------
-        obs2tel : dict
-            obs2tel of the OTFTP command
-        t0 : float
-            Scan start T0 [unix sec]
-        duration : float
-            Scan duration D [sec]
-
-        Returns
-        -------
-        payload : dict
-            start_time (unix), coordsys and points [[t, az, el, v_az, v_el], ...]
-        """
-        t_build = time.perf_counter()
-        n_before = int(round((OTF_RAMP_TIME + OTF_SETTLE_TIME) / PATH_TIME_STEP))
-        n_after = int(np.ceil((duration + OTF_STOP_TIME) / PATH_TIME_STEP - 1e-9))
-        # at least 3 points for the second-order velocities
-        n_after = max(n_after, 2 - n_before)
-        tau = np.arange(-n_before, n_after + 1) * PATH_TIME_STEP
-        f = _otf_scan_time(tau, duration, OTF_RAMP_TIME, OTF_STOP_TIME)
-        az, el = self._otf_horizon_positions(obs2tel, t0 + tau, f)
-
-        # Azimuth is unwrapped so a 0/360 crossing gets the right velocity, then
-        # wrapped back to [0, 360). NaN (unreachable overtop) would spread
-        # through the unwrap: skip it.
-        if np.all(np.isfinite(az)):
-            az = np.unwrap(az, period=360.0)
-        v_az = np.gradient(az, tau, edge_order=2)
-        v_el = np.gradient(el, tau, edge_order=2)
-        az = np.mod(az, 360.0)
-
-        points = np.column_stack([tau - tau[0], az, el, v_az, v_el])
-        payload = {
-            "start_time": t0 + tau[0],
-            "coordsys": "Horizon",
-            "points": points.tolist(),
-        }
-        self.log.info(
-            f"OTF payload ({len(tau)} points) computed in {time.perf_counter() - t_build:.3f} s"
-        )
-        return payload
-
-    def _otf_horizon_positions(self, obs2tel, times, f):
-        """
-        Az/el of the OTF offset obs_lam/bet_del + obs_lam/bet_vel * f at times.
-        The offset is applied as one sum in obs_coord_sys_del, with
-        obs_true_angle_del, as the backend assigns it to the data.
-
-        Parameters
-        ----------
-        obs2tel : dict
-        times : np.ndarray
-            [unix sec]
-        f : np.ndarray
-            Position along the scan line at times, in seconds of nominal scan
-            speed (see _otf_scan_time)
-
-        Returns
-        -------
-        az, el : np.ndarray
-            [deg] as sent to TCS (over the top in the extended range)
-        """
-        lam_del = obs2tel["obs_lam_del"] + obs2tel["obs_lam_vel"] * np.asarray(f)
-        bet_del = obs2tel["obs_bet_del"] + obs2tel["obs_bet_vel"] * np.asarray(f)
-        altaz_frame = self._altaz_frame(Time(times, format="unix"))
-        if COORD_SYS_MAP[obs2tel["obs_coord_sys_on"]] == "altaz":
-            # HORIZON source: as _send_move_to, at every time
-            altaz = self._offset_horizon_source(obs2tel, altaz_frame, lam_del, bet_del)
-            focal_plane_az = obs2tel["obs_x_focal_plane"]
-            focal_plane_el = obs2tel["obs_y_focal_plane"]
-            if focal_plane_az != 0.0 or focal_plane_el != 0.0:
-                altaz = _apply_offset(altaz, focal_plane_az, focal_plane_el, "Y")
-        else:
-            coord, horizon_offsets = self._offset_source(obs2tel, lam_del, bet_del)
-            altaz = coord.transform_to(altaz_frame)
-            for d_lam, d_bet, true_angle in horizon_offsets:
-                altaz = _apply_offset(altaz, d_lam, d_bet, true_angle)
-        if obs2tel["obs_extended_elevation_range"] == "Y":
-            el, az = get_overtop_altaz_from_nominal(
-                alt_nominal=altaz.alt.deg, az_nominal=altaz.az.deg)
-        else:
-            az, el = altaz.az.deg, altaz.alt.deg
-        return np.asarray(az, dtype=float), np.asarray(el, dtype=float)
 
 
 def parse_arguments():

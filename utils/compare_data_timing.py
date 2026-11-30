@@ -8,6 +8,7 @@ KOSMA_obs2tel.set / KOSMA_tel2obs.set are NOT used: they only hold the latest
 command. Everything comes from
 
 - the FITS header (writeheader.c / write_fits_kosma.c):
+    OBJECT                        source name ("#..." for an ephemeris source)
     LAMBDA/BETA/COORDSYS          source
     LAMDEL/BETDEL/COSYDEL/OTADEL  map offset (OTF: line start S at T0, full speed)
     LAMOFF/BETOFF/COSYOFF         off-position offset
@@ -40,6 +41,18 @@ Not in the FITS header: obs_true_angle_off is taken as TRUE_ANGLE_OFF ("Y" in
 all current use cases); obs_x/y_focal_plane (--focal-plane) and the site
 (--site; SITELONG in the header is only printed) are options. Proper motion
 and parallax are ignored.
+
+Ephemeris sources (OBJECT "#<body>" or "#JPL<body>", e.g. #MARS, #JPLMARS;
+COORDSYS J2000): LAMBDA/BETA are the values KOSMA kephem wrote into obs2tel,
+which the translator takes as ICRS like any other source. Instead of them, the
+expected position is where the body actually was: the AltAz position of the
+body from astropy (--ephemeris, default de440s; --no-ephemeris: use
+LAMBDA/BETA) at the time of every window / housekeeping sample, with the
+offsets applied as for any source. For this the body position is expressed as
+the ICRS RA/Dec that the translator would have needed (src_lam/src_bet, at the
+window centre); d_hdr_lam/d_hdr_bet = LAMBDA/BETA - src [arcsec, lam * cos(bet)]
+is then the error of the commanded source position. Bodies: see
+EPHEMERIS_BODIES; other "#" sources (e.g. comets) use LAMBDA/BETA.
 
 Housekeeping (--hk): text file with time, az, el [deg]. Time is unix s, ms or
 us (detected from the magnitude) or ISO 8601 UTC. Columns are selected by
@@ -86,7 +99,8 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from astropy import units as u
-from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.coordinates import (AltAz, EarthLocation, SkyCoord, get_body,
+                                 solar_system_ephemeris)
 from astropy.io import fits
 from astropy.time import Time
 
@@ -109,6 +123,22 @@ COORD_SYS_MAP = {
 HORIZON = "HORIZON"
 # obs_true_angle_off, not in the FITS header ("Y" in all current use cases)
 TRUE_ANGLE_OFF = "Y"
+
+# ---------------------------------------------------------------------------
+# Ephemeris sources: OBJECT "#<body>" or "#JPL<body>" (KOSMA kephem; LAMBDA/BETA
+# are then the J2000 values kephem wrote, which the translator takes as ICRS)
+# ---------------------------------------------------------------------------
+EPHEMERIS_PREFIX = "#"
+EPHEMERIS_JPL_PREFIX = "JPL"
+# kephem body name -> astropy body name (kephem also accepts NEPTUN)
+EPHEMERIS_BODIES = {
+    "SUN": "sun", "MOON": "moon", "MERCURY": "mercury", "VENUS": "venus",
+    "MARS": "mars", "JUPITER": "jupiter", "SATURN": "saturn", "URANUS": "uranus",
+    "NEPTUNE": "neptune", "NEPTUN": "neptune", "PLUTO": "pluto",
+}
+# astropy solar_system_ephemeris; the JPL kernels need jplephem and are
+# downloaded once (astropy cache)
+DEFAULT_EPHEMERIS = "de440s"
 
 # ---------------------------------------------------------------------------
 # Log parsing
@@ -227,6 +257,7 @@ class DataFile:
     scan: int
     obsmode: str
     subobsmode: str
+    source: str             # OBJECT; "#..." for an ephemeris source
     utc_start_sec: int      # DATE-UT, truncated [unix sec]
     is_otf: bool
     is_load: bool           # CAL (HOT/COL/SKY/ZER): time window only
@@ -300,6 +331,14 @@ def parse_arguments():
                             metavar=("P_HPA", "T_DEGC", "RH", "WL_MICRON"),
                             help="refraction parameters (default: from the translator log)")
     refraction.add_argument("--no-refraction", action="store_true")
+    ephemeris = parser.add_mutually_exclusive_group()
+    ephemeris.add_argument("--ephemeris", default=DEFAULT_EPHEMERIS,
+                           help="astropy solar system ephemeris for ephemeris sources "
+                                "(OBJECT '#...'), e.g. builtin, de432s, de440s "
+                                f"(default {DEFAULT_EPHEMERIS})")
+    ephemeris.add_argument("--no-ephemeris", action="store_true",
+                           help="use LAMBDA/BETA from the FITS header also for ephemeris "
+                                "sources")
     parser.add_argument("--focal-plane", nargs=2, type=float, default=[0.0, 0.0],
                         metavar=("X_ARCSEC", "Y_ARCSEC"),
                         help="obs_x/y_focal_plane (not in FITS; default 0 0)")
@@ -398,6 +437,7 @@ def read_data_file(path):
         scan=int(header.get("SCANNUM", -1)),
         obsmode=obsmode,
         subobsmode=_header_str(header, "SOBSMODE"),
+        source=_header_str(header, "OBJECT"),
         utc_start_sec=int(round(utc)),
         is_otf=is_otf,
         is_load=is_load,
@@ -810,13 +850,81 @@ def apply_offset_in_frame(coord, frame, d_lam, d_bet, true_angle):
     return apply_offset(coord.transform_to(frame), d_lam, d_bet, true_angle).transform_to(base)
 
 
-def expected_altaz(data_file, times, lam_del, bet_del, location, refraction, focal_plane):
+def ephemeris_body(data_file, ephemeris):
+    """
+    astropy body name if the source position is computed from the ephemeris:
+    OBJECT "#<body>" or "#JPL<body>" with a known body, COORDSYS J2000 and
+    ephemeris not None. Otherwise None (LAMBDA/BETA are used).
+    """
+    source = data_file.source.upper()
+    if (ephemeris is None or not source.startswith(EPHEMERIS_PREFIX)
+            or data_file.coord_sys_on != "J2000"):
+        return None
+    name = source[len(EPHEMERIS_PREFIX):]
+    if name.startswith(EPHEMERIS_JPL_PREFIX):
+        name = name[len(EPHEMERIS_JPL_PREFIX):]
+    return EPHEMERIS_BODIES.get(name)
+
+
+def ephemeris_radec(body, times, location, refraction, ephemeris):
+    """
+    ICRS RA/Dec that points at body at times: the AltAz position of body seen
+    from location (astropy get_body: topocentric, with light time, aberration
+    and, with refraction, refraction), converted back to ICRS without
+    distance in the same AltAz frame. Transformed to AltAz as the translator
+    does with LAMBDA/BETA, it gives the position of the body again, so it can
+    be compared directly with LAMBDA/BETA.
+
+    Parameters
+    ----------
+    body : str
+        astropy body name (see EPHEMERIS_BODIES)
+    times : array_like
+        [unix sec]
+    location : astropy.coordinates.EarthLocation
+    refraction : dict
+        AltAz refraction parameters ({}: none)
+    ephemeris : str
+        astropy solar_system_ephemeris, e.g. "de440s"
+
+    Returns
+    -------
+    ra, dec : np.ndarray
+        [deg] one per time
+    """
+    t = Time(np.atleast_1d(np.asarray(times, dtype=float)), format="unix")
+    altaz_frame = AltAz(obstime=t, location=location, **refraction)
+    with solar_system_ephemeris.set(ephemeris):
+        body_altaz = get_body(body, t, location).transform_to(altaz_frame)
+    # direction only: without distance the transform to ICRS does not move the
+    # origin to the barycentre
+    icrs = SkyCoord(body_altaz.az, body_altaz.alt, frame=altaz_frame).icrs
+    return icrs.ra.deg, icrs.dec.deg
+
+
+def source_position(data_file, times, location, refraction, ephemeris):
+    """
+    Source position [deg] in COORDSYS at times [unix sec]: from the ephemeris
+    for an ephemeris source (see ephemeris_body), else LAMBDA/BETA.
+    """
+    n = len(times)
+    body = ephemeris_body(data_file, ephemeris)
+    if body is None:
+        return np.full(n, data_file.lam_on), np.full(n, data_file.bet_on)
+    return ephemeris_radec(body, times, location, refraction, ephemeris)
+
+
+def expected_altaz(data_file, times, lam_del, bet_del, location, refraction, focal_plane,
+                   ephemeris=None):
     """
     Expected (commanded) AltAz position at times for the map offsets
-    lam_del/bet_del [arcsec], arrays of the same length as times.
+    lam_del/bet_del [arcsec], arrays of the same length as times. The source
+    position is computed from the ephemeris for an ephemeris source (see
+    source_position).
     """
     times = np.asarray(times, dtype=float)
     n = len(times)
+    lam_on, bet_on = source_position(data_file, times, location, refraction, ephemeris)
     altaz_frame = AltAz(obstime=Time(times, format="unix"), location=location, **refraction)
     frames = {name: (altaz_frame if frame == "altaz" else frame)
               for name, frame in COORD_SYS_MAP.items()}
@@ -829,8 +937,7 @@ def expected_altaz(data_file, times, lam_del, bet_del, location, refraction, foc
         (data_file.coord_sys_off, lam_off, bet_off, TRUE_ANGLE_OFF),
     )
     source_is_horizon = data_file.coord_sys_on == HORIZON
-    coord = SkyCoord(np.full(n, data_file.lam_on) * u.deg, np.full(n, data_file.bet_on) * u.deg,
-                     frame=frames[data_file.coord_sys_on])
+    coord = SkyCoord(lam_on * u.deg, bet_on * u.deg, frame=frames[data_file.coord_sys_on])
     for coord_sys, d_lam, d_bet, true_angle in offsets:
         if source_is_horizon or coord_sys != HORIZON:
             coord = apply_offset_in_frame(coord, frames[coord_sys], d_lam, d_bet, true_angle)
@@ -858,7 +965,8 @@ def wrap180(angle_deg):
 # Comparison with housekeeping
 # ===========================================================================
 
-def compare_samples(data_file, windows, hk, location, refraction, focal_plane, payloads):
+def compare_samples(data_file, windows, hk, location, refraction, focal_plane, payloads,
+                    ephemeris=None):
     """
     Differences of the housekeeping samples inside the windows from the
     expected position at the same time, and from the sent path (payloads,
@@ -876,7 +984,7 @@ def compare_samples(data_file, windows, hk, location, refraction, focal_plane, p
     t, az, el, window = hk_t[inside], hk_az[inside], hk_el[inside], window[inside]
     lam_del, bet_del = offsets_at(data_file, windows, t)
     expected = expected_altaz(data_file, t, lam_del, bet_del, location, refraction,
-                              focal_plane)
+                              focal_plane, ephemeris)
     exp_az, exp_el = expected.az.deg, expected.alt.deg
     cos_el = np.cos(np.deg2rad(exp_el))
     d_az = wrap180(az - exp_az) * cos_el * 3600.0
@@ -886,7 +994,7 @@ def compare_samples(data_file, windows, hk, location, refraction, focal_plane, p
     t_next = t + MOTION_TIME_STEP
     lam_next, bet_next = offsets_at(data_file, windows, t_next)
     expected_next = expected_altaz(data_file, t_next, lam_next, bet_next, location,
-                                   refraction, focal_plane)
+                                   refraction, focal_plane, ephemeris)
     v_az = wrap180(expected_next.az.deg - exp_az) * cos_el * 3600.0 / MOTION_TIME_STEP
     v_el = (expected_next.alt.deg - exp_el) * 3600.0 / MOTION_TIME_STEP
     speed = np.hypot(v_az, v_el)
@@ -963,6 +1071,8 @@ WINDOW_COLUMNS = (
     ("start_spread", 4), ("timediff", 4),
     ("path_kind", None), ("path_start", 3), ("path_start_frac", 3), ("path_age", 3),
     ("lam_del", 3), ("bet_del", 3), ("lam_off", 3), ("bet_off", 3),
+    ("source", None), ("ephem", None), ("src_lam", 7), ("src_bet", 7),
+    ("d_hdr_lam", 2), ("d_hdr_bet", 2),
     ("exp_ra", 7), ("exp_dec", 7), ("exp_az", 6), ("exp_el", 6), ("refraction", None),
     ("n_hk", None), ("d_az_mean", 2), ("d_el_mean", 2), ("d_rms", 2), ("d_max", 2),
     ("lag_mean", 3), ("cross_mean", 2),
@@ -1001,27 +1111,42 @@ def refraction_text(refraction):
 # ===========================================================================
 
 def process_file(data_file, log_starts, path_starts, refractions, refraction_override, hk,
-                 location, focal_plane, payloads):
+                 location, focal_plane, payloads, ephemeris=None):
     """
     Window rows and sample rows of one data file. A load (CAL) file gets its
     time window only: the telescope position does not matter for it.
+
+    For an ephemeris source (see ephemeris_body) src_lam/src_bet is the ICRS
+    position that points at the body at the window centre (ephemeris_radec),
+    and d_hdr_lam/d_hdr_bet = LAMBDA/BETA - src_lam/src_bet [arcsec,
+    lam * cos(bet)] is the error of the commanded source position. It
+    includes the motion of the body since kephem computed LAMBDA/BETA.
     """
     windows = data_windows(data_file, log_starts)
     refraction = refraction_at(windows.t0, refractions, refraction_override)
     t_mid = (windows.t_begin + windows.t_end) / 2
     lam_del, bet_del = offsets_at(data_file, windows, t_mid)
+    body = ephemeris_body(data_file, ephemeris)
     samples = None
+    nan = np.full(len(t_mid), np.nan)
     if data_file.is_load:
-        exp_ra = exp_dec = exp_az = exp_el = np.full(len(t_mid), np.nan)
+        exp_ra = exp_dec = exp_az = exp_el = src_lam = src_bet = nan
     else:
+        src_lam, src_bet = source_position(data_file, t_mid, location, refraction, ephemeris)
         expected = expected_altaz(data_file, t_mid, lam_del, bet_del, location, refraction,
-                                  focal_plane)
+                                  focal_plane, ephemeris)
         expected_icrs = expected.icrs
         exp_ra, exp_dec = expected_icrs.ra.deg, expected_icrs.dec.deg
         exp_az, exp_el = expected.az.deg, expected.alt.deg
         if hk is not None:
             samples = compare_samples(data_file, windows, hk, location, refraction,
-                                      focal_plane, payloads)
+                                      focal_plane, payloads, ephemeris)
+    if body is None or data_file.is_load:
+        d_hdr_lam = d_hdr_bet = nan
+    else:
+        d_hdr_lam = (wrap180(data_file.lam_on - src_lam)
+                     * np.cos(np.deg2rad(src_bet)) * 3600.0)
+        d_hdr_bet = (data_file.bet_on - src_bet) * 3600.0
 
     kind = data_kind(data_file)
     name = os.path.basename(data_file.path)
@@ -1041,6 +1166,9 @@ def process_file(data_file, log_starts, path_starts, refractions, refraction_ove
             "path_age": t_mid[i] - path.t if path else float("nan"),
             "lam_del": lam_del[i], "bet_del": bet_del[i],
             "lam_off": data_file.lam_off, "bet_off": data_file.bet_off,
+            "source": data_file.source, "ephem": body or "",
+            "src_lam": src_lam[i], "src_bet": src_bet[i],
+            "d_hdr_lam": d_hdr_lam[i], "d_hdr_bet": d_hdr_bet[i],
             "exp_ra": exp_ra[i], "exp_dec": exp_dec[i],
             "exp_az": exp_az[i], "exp_el": exp_el[i],
             "refraction": refraction_text(refraction),
@@ -1074,6 +1202,13 @@ def print_summary(data_file, windows, window_rows):
     line += f"), {len(window_rows)} window(s) of {data_file.int_time:.3f} s"
     if data_file.is_otf:
         line += f", timediff {windows.timediff:+.3f} s"
+    if data_file.source.startswith(EPHEMERIS_PREFIX) and not data_file.is_load:
+        first = window_rows[0]
+        if first["ephem"]:
+            line += (f", {data_file.source}: LAMBDA/BETA - ephemeris "
+                     f"{first['d_hdr_lam']:+.1f}\" {first['d_hdr_bet']:+.1f}\"")
+        else:
+            line += f", {data_file.source}: LAMBDA/BETA used, not the ephemeris"
     n_hk = sum(row["n_hk"] for row in window_rows)
     if n_hk:
         lags = np.array([row["lag_mean"] for row in window_rows], dtype=float)
@@ -1132,12 +1267,16 @@ def main():
         sys.exit("no TP/OTF FITS files")
     print(f"site used: lat {args.site[0]} lon(east) {args.site[1]} height {args.site[2]}; "
           f"FITS SITELAT/SITELONG/SITEALT = {data_files[0].site_header}")
+    ephemeris = None if args.no_ephemeris else args.ephemeris
+    if any(ephemeris_body(f, ephemeris) for f in data_files):
+        print(f"ephemeris sources: source position from the {ephemeris} ephemeris, "
+              f"not LAMBDA/BETA")
 
     all_window_rows, all_sample_rows = [], []
     for data_file in data_files:
         windows, window_rows, sample_rows = process_file(
             data_file, log_starts, path_starts, refractions, refraction_override, hk,
-            location, args.focal_plane, payloads)
+            location, args.focal_plane, payloads, ephemeris)
         print_summary(data_file, windows, window_rows)
         all_window_rows += window_rows
         all_sample_rows += sample_rows
