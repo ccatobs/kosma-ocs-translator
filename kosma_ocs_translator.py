@@ -987,6 +987,8 @@ class KOSMA_translator:
         input_dict["tel_longitude"] = -self.location.lon.deg
         input_dict["tel_altitude"] = self.location.height.to(u.m).value
         input_dict["tel_telescope"] = "CCAT"
+        # TODO: we can implement tel_supports_ephemeris = Y, where the translator
+        # calculates the ephemeris.
         input_dict["tel_supports_ephemeris"] = "N"
         input_dict["tel_plate_scale"] = "13.89"
         # TODO: for the moment put the default constant value tel_plate_scale
