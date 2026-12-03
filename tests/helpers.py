@@ -5,17 +5,13 @@ Not a pytest module — imported directly by conftest.py and test files.
 import time
 from pathlib import Path
 import numpy as np
-from astropy.coordinates import EarthLocation
-from astropy import units as u
+
+from fyst_site import FYST_LOCATION
 
 DATA_DIR = Path(__file__).parent / "data"
 
 # CCAT site coordinates
-CCAT_LOCATION = EarthLocation(
-    lat=-22.985639 * u.deg,
-    lon=-67.740278 * u.deg,
-    height=5611.8 * u.m,
-)
+CCAT_LOCATION = FYST_LOCATION
 
 # Default obs2tel values — mirror of tests/data/KOSMA_obs2tel.set.
 # Tests override only the keys they care about; add new defaults here

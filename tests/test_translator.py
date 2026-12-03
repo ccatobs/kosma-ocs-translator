@@ -557,11 +557,11 @@ def test_first_slew_writes_status(translator_factory, mock_ocs):
 
 
 def test_slew_target_replaces_previous_path(translator_factory, mock_ocs):
-    # the previous path (static at az=180, el=45) and its HORIZON map offset
+    # the previous path (static at az=180, el=45) and its HORIZON off offset
     # must not be reported for the new cookie while slewing
     t = translator_factory(obs2tel_overrides={
-        "obs_wavelength": 0.6, "obs_coord_sys_del": "HORIZON",
-        "obs_lam_del": 60.0, "obs_bet_del": 30.0})
+        "obs_wavelength": 0.6, "obs_coord_sys_off": "HORIZON",
+        "obs_lam_off": 60.0, "obs_bet_off": 30.0})
     t._return_cookie(2, np.inf, slew_target=(200.0, 30.0, _status_unix(mock_ocs) - 5.0))
 
     result, ccd = t.set_tel2obs_dict()
@@ -656,16 +656,19 @@ def test_on_track_uses_payload_plus_pointing_correction(
     assert ccd["del_tel_rep_elv"] == pytest.approx(np.deg2rad(correction[1] / 2))
 
 
-@pytest.mark.parametrize("coord_sys_on,coord_sys_del,expected_deg", [
+@pytest.mark.parametrize("coord_sys_on,coord_sys_off,expected_deg", [
     pytest.param("J2000",   "HORIZON", (1.0, -0.5), id="horizon_offset_on_j2000_source"),
     pytest.param("HORIZON", "HORIZON", (1.0, -0.5), id="horizon_offset_on_horizon_source"),
     pytest.param("HORIZON", "J2000",   (0.0, 0.0),  id="j2000_offset_not_reported"),
 ])
-def test_ccdpos_offsets(translator_factory, coord_sys_on, coord_sys_del, expected_deg):
+def test_ccdpos_offsets(translator_factory, coord_sys_on, coord_sys_off, expected_deg):
+    # op_oazm / op_oelv are the off offset (starpoint -s), as in astra_track
     t = translator_factory(obs2tel_overrides={
         "obs_coord_sys_on": coord_sys_on, "obs_lam_on": 170.0, "obs_bet_on": 50.0,
-        "obs_coord_sys_del": coord_sys_del,
-        "obs_lam_del": 3600.0, "obs_bet_del": -1800.0,   # arcsec
+        "obs_coord_sys_off": coord_sys_off,
+        "obs_lam_off": 3600.0, "obs_bet_off": -1800.0,   # arcsec
+        # the map offset must not be reported
+        "obs_coord_sys_del": "HORIZON", "obs_lam_del": 120.0, "obs_bet_del": 240.0,
         "obs_wavelength": 0.6,
     })
 

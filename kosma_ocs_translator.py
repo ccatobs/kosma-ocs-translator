@@ -18,6 +18,7 @@ except ImportError:
     print("sun-avoidance not found. Install from git@github.com:ccatobs/sun-avoidance.git")
     sys.exit(1)
 
+from fyst_site import DEFAULT_WEATHER
 from kosma_ocs_lib import (
     DEFAULT_LOGGER_NAME,
     KOSMA_SPEM_FILE,
@@ -73,19 +74,12 @@ _FRAME_EPOCHS = {
 POINTING_MODEL_MISSING = ("CCAT-ACU-MISSING", "MISSING")
 
 # ---------------------------------------------------------------------------
-# Observing wavelength and refraction
+# Observing wavelength (weather for the refraction correction: fyst_site.DEFAULT_WEATHER)
 # ---------------------------------------------------------------------------
 # [micron] obs_wavelength separating submm observations (at or above this value)
 # from optical / infrared camera observations (below this value).
 # KOSMA_ccdpos.sim is written only for the latter.
 SUBMM_MIN_WAVELENGTH = 100.0
-
-# used for the refraction correction if the weather parameters are bad or missing
-DEFAULT_WEATHER = {
-    "pressure": 0.518 * u.bar,
-    "temperature": -5.9 * u.deg_C,
-    "relative_humidity": 0.24,
-}
 
 # ---------------------------------------------------------------------------
 # Slew before a path (see KOSMA_translator._slew_to)
@@ -1231,13 +1225,15 @@ class KOSMA_translator:
         # commanded (path) elevation velocity, deg/s -> arcsec/s, as in astra_track
         ccd_input_dict["op_vel_elv"] = input_dict["tel_vel_elv_cmd"] * 3600.0
 
+        # The off-position offset, as in astra_track (c_olam, c_obet): starpoint -s
+        # commands its square of positions with it, not with the map offset.
         # last_obs2tel is None if the very first path failed, and the previous
         # command while slewing
         if (not input_dict["slewing"] and self.last_obs2tel is not None
-                and self.last_obs2tel["obs_coord_sys_del"] == "HORIZON"):
-            # obs_lam_del, obs_bet_del are in arcsec
-            ccd_input_dict["op_oazm"] = np.deg2rad(self.last_obs2tel["obs_lam_del"] / 3600.0)
-            ccd_input_dict["op_oelv"] = np.deg2rad(self.last_obs2tel["obs_bet_del"] / 3600.0)
+                and self.last_obs2tel["obs_coord_sys_off"] == "HORIZON"):
+            # obs_lam_off, obs_bet_off are in arcsec
+            ccd_input_dict["op_oazm"] = np.deg2rad(self.last_obs2tel["obs_lam_off"] / 3600.0)
+            ccd_input_dict["op_oelv"] = np.deg2rad(self.last_obs2tel["obs_bet_off"] / 3600.0)
         else:
             # these values are irrelevant if not Horizon
             ccd_input_dict["op_oazm"] = 0

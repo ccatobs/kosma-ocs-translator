@@ -104,12 +104,9 @@ from astropy.coordinates import (AltAz, EarthLocation, SkyCoord, get_body,
 from astropy.io import fits
 from astropy.time import Time
 
-# ---------------------------------------------------------------------------
-# Site (east positive), as tests/helpers.py CCAT_LOCATION
-# ---------------------------------------------------------------------------
-CCAT_LAT_DEG = -22.985639
-CCAT_LON_DEG = -67.740278
-CCAT_HEIGHT_M = 5611.8
+# fyst_site.py is in the repository root, also found if the package is not installed
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from fyst_site import FYST_HEIGHT_M, FYST_LAT_DEG, FYST_LON_DEG  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Coordinate systems: KOSMA name -> astropy frame name (as the translator)
@@ -325,7 +322,7 @@ def parse_arguments():
                         help="[sec] added to the housekeeping times")
     parser.add_argument("--site", nargs=3, type=float,
                         metavar=("LAT_DEG", "LON_EAST_DEG", "HEIGHT_M"),
-                        default=[CCAT_LAT_DEG, CCAT_LON_DEG, CCAT_HEIGHT_M])
+                        default=[FYST_LAT_DEG, FYST_LON_DEG, FYST_HEIGHT_M])
     refraction = parser.add_mutually_exclusive_group()
     refraction.add_argument("--refraction", nargs=4, type=float,
                             metavar=("P_HPA", "T_DEGC", "RH", "WL_MICRON"),

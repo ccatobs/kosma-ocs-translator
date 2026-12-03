@@ -3,6 +3,8 @@ from pathlib import Path
 
 # Make tests/helpers.py importable as "helpers" from any test file
 sys.path.insert(0, str(Path(__file__).parent))
+# Test the modules of this repository (helpers.py needs fyst_site), not an installed copy
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 from unittest.mock import MagicMock
