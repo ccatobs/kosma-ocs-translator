@@ -8,6 +8,8 @@ import logging
 import math
 import os
 import re
+import shlex
+import sys
 
 from kosma_ocs_lib import (
     FILE_ONLY,
@@ -362,6 +364,8 @@ def main():
     args = parse_arguments()
     log_level = getattr(logging, args.log_level)
     log = setup_logging(LOGGER_NAME, LOG_FILE, log_level)
+    log.info(
+        f"script starts : {os.path.basename(sys.argv[0])} {shlex.join(sys.argv[1:])}")
     ocs = setup_ocs(
         use_local_dev=args.use_local_dev,
         certificates_path=args.certificates_path,

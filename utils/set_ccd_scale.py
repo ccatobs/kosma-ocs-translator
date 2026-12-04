@@ -14,11 +14,14 @@ Examples:
 import argparse
 import csv
 import math
+import os
 import shlex
 import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
+
+from compare_data_timing import log_script_start
 
 # =============================================================================
 # Definitions: summary CSV <-> KOSMA_ccd.scale
@@ -68,6 +71,8 @@ ARCSEC_PER_RAD = 180.0 * 3600.0 / math.pi
 PARITY_SIGN = {"normal": 1.0, "flipped": -1.0}
 DEFAULT_IMAGE_SIZE_PIX = (1920, 1080)     # ASI585MM with binning 2, to check the boresight
 KSET_COMMAND = "Kset_ccd"
+# command line log (compare_data_timing.log_script_start)
+DEFAULT_LOGFNAME = f"{os.path.splitext(os.path.basename(__file__))[0]}.log"
 
 # columns of the summary CSV that define the camera model
 CAMERA_COLUMNS = ("scale_arcsec_per_pix", "rotation_deg", "parity",
@@ -120,11 +125,14 @@ def parse_args():
                         default=DEFAULT_IMAGE_SIZE_PIX,
                         help="[pix] to check that the reference pixel is inside the image "
                              "(default: %(default)s)")
+    parser.add_argument("--logfname", default=DEFAULT_LOGFNAME,
+                        help=f"log file, appended (default {DEFAULT_LOGFNAME})")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    log_script_start(args.logfname)
     row = read_camera_row(args.summary_csv, args.run)
     print("# camera model: " + ", ".join(f"{name} = {row[name]}" for name in CAMERA_COLUMNS))
     print(f"# fit: {row['fit_plate']}, {row['n_points_used']} points, "

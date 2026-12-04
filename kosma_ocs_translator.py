@@ -2,6 +2,7 @@ import time
 import json
 import logging
 import os
+import shlex
 import socket
 from astropy.coordinates import SkyCoord, AltAz, Distance
 from astropy import units as u
@@ -2527,6 +2528,8 @@ def main():
     args = parse_arguments()
     log_level = getattr(logging, args.log_level)
     logger = setup_logging(DEFAULT_LOGGER_NAME, LOG_FILE, log_level)
+    logger.info(
+        f"script starts : {os.path.basename(sys.argv[0])} {shlex.join(sys.argv[1:])}")
     ocs = setup_ocs(
         use_roof_mount=args.use_roof_mount,
         use_local_dev=args.use_local_dev,
