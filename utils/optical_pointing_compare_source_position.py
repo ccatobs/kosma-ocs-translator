@@ -2,9 +2,17 @@
 """Compare the detected position of a source in FITS images with its expected position.
 
 Directory layout (one "run" = one image/housekeeping pair):
-    <data_dir>/<run>/images/*.fits
+    <data_dir>/<run>/images/**/*.fits   (searched recursively, e.g. images/<camera>/*.fits)
     <data_dir>/<run>/hk/*.ecsv          (ACU position log)
 If <data_dir> itself contains images/ and hk/, it is treated as a single run.
+
+Several cameras: the camera of each image is taken from the FITS header INSTRUME, not
+from the folder name. Every run is split by camera and each (run, camera) pair is
+processed on its own (its own PDF page, results table and summary CSV row). The
+camera model is fitted per camera: with --fit-scope global one model for all runs of
+the same camera, with --fit-scope run one per (run, camera). --camera selects cameras.
+The fixed camera options (--pixel-scale, --rotation, flips, --boresight) apply to all
+cameras; --focal-length uses the pixel size and binning of each camera's header.
 
 For every image of a run:
   1. subtract the local background, take the most significant compact peak and fit a
@@ -26,9 +34,12 @@ For every image of a run:
   5. convert the measured pixel centroid to an offset with a simple camera model
      (plate scale, rotation, flips, boresight pixel) or fit that model (--fit-plate).
 
-Output: one PDF with one page per run, plus a results table (ECSV) per run.
-With one camera model for all runs, the last page shows the residuals of all runs together.
-<name>_summary.csv lists the fit results and the mean/std values of each page, one row per run;
+Output: one PDF with one page per (run, camera), plus a results table (ECSV) per
+(run, camera), named <run>_<camera>_source_positions.ecsv.
+With one camera model for all runs (--fit-scope global), a page after the runs of each
+camera shows the residuals of all its runs together.
+<name>_summary.csv lists the fit results and the mean/std values of each page, one row per
+(run, camera);
 <name>_summary_columns.csv describes its columns.
 The right column of the page shows the detected pixel positions and the expected target
 Az/El as they are, without any camera model.
@@ -50,6 +61,7 @@ import csv
 import glob
 import logging
 import os
+import re
 import shlex
 import sys
 import time
@@ -85,13 +97,16 @@ REFRACTION_MODES = ("default", "hk", "none")
 # [micron] effective wavelength per camera (FITS header INSTRUME); add new cameras here
 CAMERA_WAVELENGTH_UM = {
     "ZWO ASI585MM Pro": 0.5,
+    "ZWO ASI294MM" : 0.5,
 }
 
 # --- Directory layout ---
 DEFAULT_RUN_PATTERN = "*"          # run directories inside data_dir
 DEFAULT_IMAGE_SUBDIR = "images"
 DEFAULT_HK_SUBDIR = "hk"
-DEFAULT_FITS_PATTERN = "*.fits"
+DEFAULT_FITS_PATTERN = "*.fits"    # searched recursively below the image subdirectory
+UNKNOWN_CAMERA = "unknown"         # camera name of images without INSTRUME
+CAMERA_SLUG_PATTERN = r"[^A-Za-z0-9]+"  # replaced by "_" in output names
 DEFAULT_HK_PATTERN = "*.ecsv"
 DEFAULT_OUT_DIR = "source_position_results"
 DEFAULT_PDF_NAME = "source_positions.pdf"
@@ -116,6 +131,7 @@ SUMMARY_QUANTITIES = (             # (results column, CSV name, only detected im
 )
 SUMMARY_COLUMNS = {                # CSV column: description, in the order of the CSV
     "run": "run directory name",
+    "camera": "camera model from the FITS header INSTRUME; each run is split by camera",
     "source": "source name from OBJECT in the FITS headers; position from the solar system "
               "ephemeris, or from --radec (then RA/Dec [deg, ICRS] are given after the name)",
     "time_first_image_utc": "UTC of the first image (centre of DATE-BEG..DATE-END)",
@@ -271,16 +287,21 @@ class Refraction:
 
 @dataclass
 class RunPaths:
-    """One image folder + its housekeeping (pointing log) files."""
-    name: str
+    """Images of one camera in one run + the run's housekeeping (pointing log) files."""
+    name: str                      # <run>_<camera slug>, used for output file names
+    run: str                       # run directory name
+    camera: str                    # FITS header INSTRUME
     image_dir: str
+    image_files: list = field(default_factory=list)
     hk_files: list = field(default_factory=list)
 
 
 @dataclass
 class RunData:
-    """Pass-1 result of one run: everything that does not depend on the camera model."""
+    """Pass-1 result of one (run, camera): everything that does not depend on the camera model."""
     name: str
+    run: str
+    camera: str
     results: Table
     t_ref: Time
     source_label: str
@@ -319,6 +340,8 @@ class RunResult:
     notes: list = field(default_factory=list)
     error: str = ""
     fit_values: dict = field(default_factory=dict)
+    run: str = ""
+    camera: str = ""
 
 
 # =============================================================================
@@ -346,24 +369,67 @@ def log_script_start(logfname):
 # Directory layout
 # =============================================================================
 
-def find_runs(data_dir, run_pattern, image_subdir, hk_subdir, hk_pattern):
-    """Return a list of RunPaths. data_dir may itself be a single run."""
-    if os.path.isdir(os.path.join(data_dir, image_subdir)):
+def camera_slug(camera):
+    """Camera name usable in file names, e.g. 'ZWO ASI585MM Pro' -> 'ZWO_ASI585MM_Pro'."""
+    return re.sub(CAMERA_SLUG_PATTERN, "_", camera).strip("_") or UNKNOWN_CAMERA
+
+
+def camera_selected(camera, selections):
+    """Whether the camera matches one of --camera (case-insensitive substring); all if None."""
+    if not selections:
+        return True
+    return any(selection.lower() in camera.lower() for selection in selections)
+
+
+def group_by_camera(paths):
+    """{camera (INSTRUME): sorted list of FITS paths}; unreadable files are skipped."""
+    groups = {}
+    for path in paths:
+        try:
+            camera = camera_name(read_image_header(path))
+        except Exception as error:  # noqa: BLE001 - astropy raises various errors
+            print(f"WARNING: {path}: cannot read the header ({error}), skipped")
+            continue
+        groups.setdefault(camera, []).append(path)
+    return {camera: sorted(files) for camera, files in groups.items()}
+
+
+def find_runs(args):
+    """Return a list of RunPaths, one per (run, camera), sorted by camera, then run.
+
+    FITS files are searched recursively below the image subdirectory; the camera is the
+    header INSTRUME (camera subfolder names are not reliable). data_dir may itself be a
+    single run.
+    """
+    data_dir = args.data_dir
+    if os.path.isdir(os.path.join(data_dir, args.image_subdir)):
         candidates = [data_dir]
     else:
-        candidates = sorted(glob.glob(os.path.join(data_dir, run_pattern)))
+        candidates = sorted(glob.glob(os.path.join(data_dir, args.run_pattern)))
     runs = []
     for run_dir in candidates:
-        image_dir = os.path.join(run_dir, image_subdir)
-        hk_dir = os.path.join(run_dir, hk_subdir)
+        image_dir = os.path.join(run_dir, args.image_subdir)
+        hk_dir = os.path.join(run_dir, args.hk_subdir)
         if not (os.path.isdir(image_dir) and os.path.isdir(hk_dir)):
             continue
-        name = os.path.basename(os.path.normpath(run_dir))
-        hk_files = sorted(glob.glob(os.path.join(hk_dir, hk_pattern)))
-        runs.append(RunPaths(name, image_dir, hk_files))
+        run = os.path.basename(os.path.normpath(run_dir))
+        hk_files = sorted(glob.glob(os.path.join(hk_dir, args.hk_pattern)))
+        image_files = glob.glob(os.path.join(image_dir, "**", args.fits_pattern),
+                                recursive=True)
+        if not image_files:
+            print(f"WARNING: {run}: no {args.fits_pattern} below {image_dir}, skipped")
+            continue
+        for camera, files in group_by_camera(image_files).items():
+            if not camera_selected(camera, args.camera):
+                continue
+            print(f"{run}: {len(files)} image(s) of camera '{camera}'")
+            runs.append(RunPaths(f"{run}_{camera_slug(camera)}", run, camera, image_dir,
+                                 files, hk_files))
     if not runs:
-        sys.exit(f"No run directories with {image_subdir}/ and {hk_subdir}/ in {data_dir}")
-    return runs
+        selection = f" of camera(s) {args.camera}" if args.camera else ""
+        sys.exit(f"No run directories with {args.image_subdir}/ (FITS files{selection}) and "
+                 f"{args.hk_subdir}/ in {data_dir}")
+    return sorted(runs, key=lambda run: (run.camera, run.run))
 
 
 # =============================================================================
@@ -386,6 +452,24 @@ def read_image(path):
     while data.ndim > 2:   # cube / colour: take the first plane
         data = data[0]
     return data, header
+
+
+def read_image_header(path):
+    """Header as read_image returns it, without reading the data."""
+    with fits.open(path) as hdul:
+        for hdu in hdul:
+            if hdu.is_image and hdu.header.get("NAXIS", 0) >= 2:
+                if hdu is hdul[0]:
+                    return hdu.header
+                header = hdu.header.copy()
+                header.update(hdul[0].header)
+                return header
+    raise ValueError(f"{path}: no image data")
+
+
+def camera_name(header):
+    """Camera model from INSTRUME, UNKNOWN_CAMERA if missing."""
+    return str(header.get(KEY_INSTRUMENT, "")).strip() or UNKNOWN_CAMERA
 
 
 def read_time_window(header):
@@ -557,7 +641,7 @@ def choose_refraction(mode, header):
         return Refraction(), "none"
     if mode != "default":
         raise NotImplementedError(f"--refraction {mode} is not implemented yet")
-    camera = str(header.get(KEY_INSTRUMENT, "")).strip()
+    camera = camera_name(header)
     if camera not in CAMERA_WAVELENGTH_UM:
         raise ValueError(f"no wavelength for camera '{camera}' ({KEY_INSTRUMENT}): add it to "
                          f"CAMERA_WAVELENGTH_UM or use --refraction none")
@@ -888,9 +972,9 @@ def fit_points(run_data):
 
 def measure_run(run, args, location):
     """Pass 1: detections, expected offsets and control-system check (no camera model)."""
-    files = sorted(glob.glob(os.path.join(run.image_dir, args.fits_pattern)))
+    files = run.image_files
     if not files:
-        raise FileNotFoundError(f"no {args.fits_pattern} in {run.image_dir}")
+        raise FileNotFoundError(f"no {args.fits_pattern} of '{run.camera}' in {run.image_dir}")
     if not run.hk_files:
         raise FileNotFoundError(f"no pointing log ({args.hk_pattern}) found")
 
@@ -907,7 +991,7 @@ def measure_run(run, args, location):
                                   args.fit_half_box, args.snr_min)
         status = (f"x={detection.x:.2f} y={detection.y:.2f}" if detection.ok
                   else "no detection")
-        print(f"  {os.path.basename(path)}: {t_beg.isot} .. {t_end.isot}  {status}"
+        print(f"  {os.path.relpath(path, run.image_dir)}: {t_beg.isot} .. {t_end.isot}  {status}"
               f"  (snr {detection.snr:.1f}){'  [header warning]' if info['warning'] else ''}")
         if args.cutouts:
             images.append(data.astype(np.float32))
@@ -981,7 +1065,7 @@ def measure_run(run, args, location):
     t_ref = Time(t_mid_unix.min(), format="unix", scale="utc")
     t_ref.format = "isot"
     results = Table()
-    results["file"] = [os.path.basename(f) for f in files]
+    results["file"] = [os.path.relpath(f, run.image_dir) for f in files]
     results["date_beg"] = [t.isot for t in t_begs]
     results["date_end"] = [t.isot for t in t_ends]
     results["t_mid_rel_s"] = t_mid_unix - t_mid_unix.min()
@@ -1000,12 +1084,13 @@ def measure_run(run, args, location):
     results["cmd_az_deg"], results["cmd_el_deg"] = cmd_az, cmd_el
     results["cmd_model_xi"], results["cmd_model_eta"] = cmd_model_xi, cmd_model_eta
     results["tracking_xi"], results["tracking_eta"] = tracking_xi, tracking_eta
-    results.meta["run"] = run.name
+    results.meta["run"] = run.run
+    results.meta["camera"] = run.camera
     results.meta["source"] = source_label
     results.meta["refraction"] = refraction_text
 
-    return RunData(run.name, results, t_ref, source_label, body, notes, first_header,
-                   image_shape, tel_az, tel_el, src_az, src_el, files, detections, images)
+    return RunData(run.name, run.run, run.camera, results, t_ref, source_label, body, notes,
+                   first_header, image_shape, tel_az, tel_el, src_az, src_el, files, detections, images)
 
 
 def finalize_run(run_data, model, args):
@@ -1035,17 +1120,19 @@ def finalize_run(run_data, model, args):
     if args.cutouts:
         cutout_dir = os.path.join(args.out_dir, run_data.name, "cutouts")
         os.makedirs(cutout_dir, exist_ok=True)
-        for idx, path in enumerate(run_data.files):
+        for idx in range(len(run_data.files)):
             expected_x, expected_y = offset_to_pixel(affine, exp_xi[idx], exp_eta[idx])
-            name = os.path.splitext(os.path.basename(path))[0]
+            # relative path below images/: unique also with camera subfolders
+            name = os.path.splitext(results["file"][idx])[0].replace(os.sep, "_")
             plot_cutout(run_data.images[idx], run_data.detections[idx],
                         expected_x, expected_y,
-                        f"{run_data.name}/{name}\n"
+                        f"{run_data.run} ({run_data.camera})/{results['file'][idx]}\n"
                         f"{results['date_beg'][idx]} .. {results['date_end'][idx]}",
                         os.path.join(cutout_dir, f"{name}.png"))
 
     return RunResult(run_data.name, results, run_data.t_ref, run_data.source_label,
-                     model.text, run_data.notes + model.notes, fit_values=model.values)
+                     model.text, run_data.notes + model.notes, fit_values=model.values,
+                     run=run_data.run, camera=run_data.camera)
 
 
 # =============================================================================
@@ -1060,7 +1147,7 @@ def mean_std(values):
 
 def summary_row(run_result):
     """One row of the summary CSV; skipped runs only have the name and the error."""
-    row = {"run": run_result.name, "error": run_result.error,
+    row = {"run": run_result.run, "camera": run_result.camera, "error": run_result.error,
            "notes": "; ".join(run_result.notes)}
     results = run_result.results
     if results is None:
@@ -1277,7 +1364,8 @@ def add_run_page(pdf, run_result):
     """One PDF page per run."""
     fig = plt.figure(figsize=PAGE_SIZE_IN)
     if run_result.results is None:
-        fig.text(0.5, 0.5, f"{run_result.name}\n\nskipped: {run_result.error}",
+        fig.text(0.5, 0.5, f"{run_result.run}   camera: {run_result.camera}\n\n"
+                           f"skipped: {run_result.error}",
                  ha="center", va="center", fontsize=14)
         pdf.savefig(fig)
         plt.close(fig)
@@ -1308,7 +1396,7 @@ def add_run_page(pdf, run_result):
     draw_raw_panels(fig, ax_pixel, ax_azel, results)
 
     header_lines = [
-        f"{run_result.name}   source: {run_result.source_label}   "
+        f"{run_result.run}   camera: {run_result.camera}   source: {run_result.source_label}   "
         f"detections: {n_detected}/{len(results)}",
         f"camera model ({run_result.camera_text})",
     ]
@@ -1321,8 +1409,8 @@ def add_run_page(pdf, run_result):
     plt.close(fig)
 
 
-def add_summary_page(pdf, run_results, model):
-    """Last page: residuals of all runs for the common camera model."""
+def add_summary_page(pdf, run_results, model, camera):
+    """Page after the runs of one camera: residuals of all its runs for its common model."""
     fig, ax = plt.subplots(figsize=PAGE_SIZE_IN)
     all_xi, all_eta = [], []
     for idx, run_result in enumerate(run_results):
@@ -1338,7 +1426,7 @@ def add_summary_page(pdf, run_results, model):
                     marker=RUN_MARKERS[(idx // len(RUN_COLORS)) % len(RUN_MARKERS)],
                     ms=RUN_MARKER_SIZE, mec="white", mew=0.5,
                     color=RUN_COLORS[idx % len(RUN_COLORS)],
-                    label=f"{run_result.name}  (El {np.mean(column(results, 'tel_el_deg')[ok]):.1f}, "
+                    label=f"{run_result.run}  (El {np.mean(column(results, 'tel_el_deg')[ok]):.1f}, "
                           f"off {format_values(column(results, 'az_off_deg'))} / "
                           f"{format_values(column(results, 'el_off_deg'))})")
         all_xi.append(res_xi)
@@ -1355,7 +1443,7 @@ def add_summary_page(pdf, run_results, model):
                   title_fontsize=8, loc="upper left", bbox_to_anchor=(1.01, 1.0))
         ax.set_title(f"dAz cosEl: {residual_summary(np.concatenate(all_xi))}     "
                      f"dEl: {residual_summary(np.concatenate(all_eta))}", fontsize=10)
-    fig.suptitle(f"All runs: measured - expected\ncamera model ({model.text})\n"
+    fig.suptitle(f"All runs of camera {camera}: measured - expected\ncamera model ({model.text})\n"
                  f"Az logged - true: {model.az_zero_text}", fontsize=10)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
     pdf.savefig(fig)
@@ -1412,7 +1500,12 @@ def parse_args():
                         help="glob for run directories inside data_dir (e.g. 'mars_*')")
     parser.add_argument("--image-subdir", default=DEFAULT_IMAGE_SUBDIR)
     parser.add_argument("--hk-subdir", default=DEFAULT_HK_SUBDIR)
-    parser.add_argument("--fits-pattern", default=DEFAULT_FITS_PATTERN)
+    parser.add_argument("--fits-pattern", default=DEFAULT_FITS_PATTERN,
+                        help="FITS file glob, searched recursively below --image-subdir")
+    parser.add_argument("--camera", action="append", metavar="NAME",
+                        help=f"only images whose header {KEY_INSTRUMENT} contains NAME "
+                             "(case-insensitive, e.g. ASI585); repeat for several cameras; "
+                             "default: all cameras, each processed separately")
     parser.add_argument("--hk-pattern", default=DEFAULT_HK_PATTERN)
     parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
     parser.add_argument("--pdf", default=DEFAULT_PDF_NAME, help="PDF file name in --out-dir")
@@ -1451,7 +1544,8 @@ def parse_args():
                          help="fit the azimuth zero error together with --fit-plate; needs "
                               "detections at different elevations for a reliable result")
     parser.add_argument("--fit-scope",choices=("global", "run"), default="global",
-                        help="one camera model for all runs (default) or one per run")
+                        help="one camera model per camera for all its runs (default) or one "
+                             "per (run, camera)")
 
     parser.add_argument("--refraction", choices=REFRACTION_MODES, default="default",
                         help="default = typical weather (fyst_site.py); "
@@ -1482,18 +1576,19 @@ def main():
     args = parse_args()
     log_script_start(args.logfname)
     os.makedirs(args.out_dir, exist_ok=True)
-    runs = find_runs(args.data_dir, args.run_pattern, args.image_subdir, args.hk_subdir,
-                     args.hk_pattern)
+    runs = find_runs(args)
+    cameras = list(dict.fromkeys(run.camera for run in runs))   # sorted, see find_runs
 
-    # --- pass 1: measure all runs ---
+    # --- pass 1: measure all (run, camera) pairs ---
     run_datas, failed = {}, {}
     for run in runs:
-        print(f"=== {run.name} ===")
+        print(f"=== {run.run}  camera {run.camera} ===")
         try:
             run_datas[run.name] = measure_run(run, args, FYST_LOCATION)
         except Exception as error:  # noqa: BLE001 - keep going with the other runs
             traceback.print_exc()
-            failed[run.name] = RunResult(run.name, error=f"{type(error).__name__}: {error}")
+            failed[run.name] = RunResult(run.name, error=f"{type(error).__name__}: {error}",
+                                         run=run.run, camera=run.camera)
 
     # --radec is a single position: it cannot be right for several sources
     radec_sources = sorted({data.source_label for data in run_datas.values()
@@ -1502,48 +1597,57 @@ def main():
         sys.exit(f"ERROR: --radec would be used for several sources: {radec_sources}. "
                  f"Select the runs of one source with --run-pattern")
 
-    # --- camera model: one for all runs, unless per run is requested ---
-    global_model = None
-    if run_datas and (args.fit_plate == "none" or args.fit_scope == "global"):
-        first = next(iter(run_datas.values()))
-        points = [np.concatenate(arrays)
-                  for arrays in zip(*(fit_points(data) for data in run_datas.values()))]
-        global_model = camera_model(args, first.header, first.image_shape, *points)
-        print(f"\nCamera model: {global_model.text}")
-        print(f"Azimuth zero (logged - true): {global_model.az_zero_text}")
-        for note in global_model.notes:
-            print(f"  NOTE: {note}")
+    # --- camera model: one per camera for all its runs, unless per run is requested ---
+    global_models = {}
+    if args.fit_plate == "none" or args.fit_scope == "global":
+        for camera in cameras:
+            datas = [data for data in run_datas.values() if data.camera == camera]
+            if not datas:
+                continue
+            points = [np.concatenate(arrays)
+                      for arrays in zip(*(fit_points(data) for data in datas))]
+            model = camera_model(args, datas[0].header, datas[0].image_shape, *points)
+            global_models[camera] = model
+            print(f"\nCamera {camera}: model {model.text}")
+            print(f"  Azimuth zero (logged - true): {model.az_zero_text}")
+            for note in model.notes:
+                print(f"  NOTE: {note}")
 
-    # --- pass 2: residuals, tables, PDF ---
+    # --- pass 2: residuals, tables, PDF (runs grouped by camera) ---
     pdf_path = os.path.join(args.out_dir, args.pdf)
     csv_path = os.path.splitext(pdf_path)[0] + SUMMARY_CSV_SUFFIX
     run_results = []
     with PdfPages(pdf_path) as pdf:
-        for run in runs:
-            print(f"=== {run.name} ===")
-            if run.name in failed:
-                run_result = failed[run.name]
-            else:
-                run_data = run_datas[run.name]
-                model = (global_model if global_model is not None
-                         else camera_model(args, run_data.header, run_data.image_shape,
-                                           *fit_points(run_data)))
-                run_result = finalize_run(run_data, model, args)
-            for note in run_result.notes:
-                print(f"  NOTE: {note}")
-            if run_result.results is not None:
-                ok = np.asarray(run_result.results["detected"], dtype=bool)
-                print(f"  {np.sum(ok)}/{len(ok)} detected; camera {run_result.camera_text}")
-                print(f"  residual dAz cosEl: "
-                      f"{residual_summary(column(run_result.results, 'res_xi')[ok])}")
-                print(f"  residual dEl      : "
-                      f"{residual_summary(column(run_result.results, 'res_eta')[ok])}")
-            else:
-                print(f"  skipped: {run_result.error}")
-            add_run_page(pdf, run_result)
-            run_results.append(run_result)
-        if global_model is not None:
-            add_summary_page(pdf, run_results, global_model)
+        for camera in cameras:
+            camera_results = []
+            for run in (run for run in runs if run.camera == camera):
+                print(f"=== {run.run}  camera {run.camera} ===")
+                if run.name in failed:
+                    run_result = failed[run.name]
+                else:
+                    run_data = run_datas[run.name]
+                    model = global_models.get(camera)
+                    if model is None:
+                        model = camera_model(args, run_data.header, run_data.image_shape,
+                                             *fit_points(run_data))
+                    run_result = finalize_run(run_data, model, args)
+                for note in run_result.notes:
+                    print(f"  NOTE: {note}")
+                if run_result.results is not None:
+                    ok = np.asarray(run_result.results["detected"], dtype=bool)
+                    print(f"  {np.sum(ok)}/{len(ok)} detected; camera model "
+                          f"{run_result.camera_text}")
+                    print(f"  residual dAz cosEl: "
+                          f"{residual_summary(column(run_result.results, 'res_xi')[ok])}")
+                    print(f"  residual dEl      : "
+                          f"{residual_summary(column(run_result.results, 'res_eta')[ok])}")
+                else:
+                    print(f"  skipped: {run_result.error}")
+                add_run_page(pdf, run_result)
+                camera_results.append(run_result)
+            if camera in global_models:
+                add_summary_page(pdf, camera_results, global_models[camera], camera)
+            run_results.extend(camera_results)
     write_summary_csv(run_results, csv_path)
     description_path = os.path.splitext(pdf_path)[0] + SUMMARY_DESCRIPTION_SUFFIX
     write_summary_descriptions(description_path)
