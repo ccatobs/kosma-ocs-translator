@@ -14,6 +14,7 @@ Sections:
 Pixel convention: 0-based numpy indices, x = column, y = row.
 """
 
+import fnmatch
 import glob
 import logging
 import os
@@ -171,11 +172,22 @@ def group_by_camera(paths):
     return {camera: sorted(files) for camera, files in groups.items()}
 
 
-def run_directories(data_dir, run_pattern, image_subdir):
-    """Run directories in data_dir; data_dir itself if it contains the image subdirectory."""
+def run_directories(data_dir, run_pattern, image_subdir, exclude_patterns=None):
+    """Run directories in data_dir; data_dir itself if it contains the image subdirectory.
+
+    Runs whose directory name matches one of exclude_patterns (globs, e.g. 'mars_2026*')
+    are left out and listed.
+    """
     if os.path.isdir(os.path.join(data_dir, image_subdir)):
         return [data_dir]
-    return sorted(glob.glob(os.path.join(data_dir, run_pattern)))
+    runs = []
+    for run_dir in sorted(glob.glob(os.path.join(data_dir, run_pattern))):
+        name = os.path.basename(os.path.normpath(run_dir))
+        if any(fnmatch.fnmatch(name, pattern) for pattern in exclude_patterns or []):
+            print(f"{name}: excluded (--exclude-run)")
+            continue
+        runs.append(run_dir)
+    return runs
 
 
 def find_fits_files(image_dir, fits_pattern):

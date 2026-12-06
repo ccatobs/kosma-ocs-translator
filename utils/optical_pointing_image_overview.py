@@ -226,7 +226,8 @@ def measure_image(path, run, image_dir, args):
 def collect_images(args):
     """Rows of all images (camera selection applied); unreadable images are reported."""
     rows = []
-    for run_dir in run_directories(args.data_dir, args.run_pattern, args.image_subdir):
+    for run_dir in run_directories(args.data_dir, args.run_pattern, args.image_subdir,
+                                   args.exclude_run):
         image_dir = os.path.join(run_dir, args.image_subdir)
         if not os.path.isdir(image_dir):
             continue
@@ -559,6 +560,9 @@ def parse_args():
     parser.add_argument("data_dir", help="folder containing the run directories")
     parser.add_argument("--run-pattern", default=DEFAULT_RUN_PATTERN,
                         help="glob for run directories inside data_dir (e.g. 'jupiter_*')")
+    parser.add_argument("--exclude-run", action="append", metavar="PATTERN",
+                        help="leave out run directories whose name matches PATTERN (glob); "
+                             "repeat for several")
     parser.add_argument("--image-subdir", default=DEFAULT_IMAGE_SUBDIR)
     parser.add_argument("--fits-pattern", default=DEFAULT_FITS_PATTERN,
                         help="FITS file glob, searched recursively below --image-subdir")
