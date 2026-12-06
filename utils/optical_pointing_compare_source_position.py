@@ -12,7 +12,9 @@ processed on its own (its own PDF page, results table and summary CSV row). The
 camera model is fitted per camera: with --fit-scope global one model for all runs of
 the same camera, with --fit-scope run one per (run, camera). --camera selects cameras.
 The fixed camera options (--pixel-scale, --rotation, flips, --boresight) apply to all
-cameras; --focal-length uses the pixel size and binning of each camera's header.
+cameras; --focal-length can be given per camera (ASI585=660 ASI294=500) and uses the
+pixel size and binning of each camera's header. --fit-plate rotation keeps that scale and
+fits only rotation, mirror and boresight.
 
 For every image of a run:
   1. subtract the local background, take the most significant compact peak and fit a
@@ -64,12 +66,8 @@ Example:
 import argparse
 import csv
 import glob
-import logging
 import os
-import re
-import shlex
 import sys
-import time
 import traceback
 from dataclasses import dataclass, field
 
@@ -81,17 +79,21 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from astropy.coordinates import (AltAz, SkyCoord, get_body,  # noqa: E402
                                  solar_system_ephemeris)
-from astropy.io import fits  # noqa: E402
 from astropy.table import Table, vstack  # noqa: E402
 from astropy.time import Time  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
-from scipy.ndimage import gaussian_filter  # noqa: E402
-from scipy.ndimage import label as label_regions  # noqa: E402
-from scipy.optimize import curve_fit, minimize_scalar  # noqa: E402
+from scipy.optimize import minimize_scalar  # noqa: E402
 
 # fyst_site.py is in the repository root, also found if the package is not installed
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fyst_site import DEFAULT_WEATHER, FYST_LOCATION  # noqa: E402
+from optical_pointing_lib import (  # noqa: E402
+    BACKGROUND_SIGMA_PIX, DEFAULT_FITS_PATTERN, DEFAULT_IMAGE_SUBDIR, DEFAULT_RUN_PATTERN,
+    DETECTION_SNR_MIN, FIT_HALF_BOX_PIX, KEY_AZ_OFF, KEY_BINNING, KEY_EL_OFF,
+    KEY_INSTRUMENT, KEY_OBJECT, KEY_PIXEL_SIZE, MAD_TO_SIGMA, SATURATION_THRESHOLD_FRACTION,
+    SMOOTH_SIGMA_PIX, camera_name, camera_selected, camera_slug, detect_source,
+    find_fits_files, group_by_camera, is_solar_system_body, log_script_start,
+    read_header_info, read_image, read_time_window, run_directories, saturation_threshold)
 
 # =============================================================================
 # Constants (site location and default weather: fyst_site.py)
@@ -106,13 +108,8 @@ CAMERA_WAVELENGTH_UM = {
     "ZWO ASI294MM" : 0.5,
 }
 
-# --- Directory layout ---
-DEFAULT_RUN_PATTERN = "*"          # run directories inside data_dir
-DEFAULT_IMAGE_SUBDIR = "images"
+# --- Directory layout (run pattern, image subdir, FITS pattern: optical_pointing_lib) ---
 DEFAULT_HK_SUBDIR = "hk"
-DEFAULT_FITS_PATTERN = "*.fits"    # searched recursively below the image subdirectory
-UNKNOWN_CAMERA = "unknown"         # camera name of images without INSTRUME
-CAMERA_SLUG_PATTERN = r"[^A-Za-z0-9]+"  # replaced by "_" in output names
 DEFAULT_HK_PATTERN = "*.ecsv"
 DEFAULT_OUT_DIR = "source_position_results"
 DEFAULT_PDF_NAME = "source_positions.pdf"
@@ -156,8 +153,9 @@ SUMMARY_COLUMNS = {                # CSV column: description, in the order of th
     "mean_tel_az_deg": "mean logged telescope Az at the image times (azimuth zero not corrected)",
     "mean_tel_el_deg": "mean logged telescope El at the image times",
     "refraction": "refraction mode and parameters used for the expected source position",
-    "fit_plate": "camera model: none = fixed by options, shift = boresight fitted, similarity = "
-                 "scale + rotation + boresight fitted, affine = 6 parameters fitted",
+    "fit_plate": "camera model: none = fixed by options, shift = boresight fitted, rotation = "
+                 "rotation + mirror + boresight fitted (scale fixed), similarity = scale + "
+                 "rotation + boresight fitted, affine = 6 parameters fitted",
     "fit_scope": "global = one fit for all runs (same fit values in every row), run = one fit "
                  "per run; empty without a fit",
     "n_points_used": "detections used in the fit after outlier rejection",
@@ -173,6 +171,11 @@ SUMMARY_COLUMNS = {                # CSV column: description, in the order of th
                        "the image",
     "boresight_y_pix": "y pixel (0-based) of the telescope pointing direction, can be outside "
                        "the image",
+    "centre_offset_dazcosel_arcsec": "sky offset of the image centre from the telescope "
+                                     "pointing along Az (dAz cos El): camera alignment, "
+                                     "comparable between cameras",
+    "centre_offset_del_arcsec": "sky offset of the image centre from the telescope pointing "
+                                "along El",
     "az_zero_deg": "azimuth zero error, logged - true Az (fitted or given)",
     "az_zero_err_deg": "1 sigma error of az_zero_deg from the residual scatter; empty if not "
                        "fitted",
@@ -182,23 +185,10 @@ SUMMARY_COLUMNS = {                # CSV column: description, in the order of th
     "error": "reason if the run was skipped",
 }
 
-# --- Script log (command line only), as kosma-ocs-translator/utils/compare_data_timing.py ---
+# --- Script log (command line only; formats in optical_pointing_lib) ---
 DEFAULT_LOGFNAME = f"{os.path.splitext(os.path.basename(__file__))[0]}.log"
-LOG_FORMAT_FILE = "%(asctime)s %(levelname)s : %(message)s"
-LOG_FORMAT_STREAM = "%(levelname)s : %(message)s"
-LOG_DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
-# --- FITS header keywords ---
-KEY_DATE_BEG = "DATE-BEG"          # [UTC] earliest possible acquisition time
-KEY_DATE_END = "DATE-END"          # [UTC] latest possible acquisition time
-KEY_DATE_OBS = "DATE-OBS"          # [UTC] fallback if BEG/END are missing
-KEY_OBJECT = "OBJECT"              # source name; --radec is needed if it is not a solar system body
-KEY_AZ_OFF = "AZ_OFF"              # [deg] added to source Az when commanding (no cos El)
-KEY_EL_OFF = "EL_OFF"              # [deg] added to source El when commanding
-KEY_WARNING = "WARNING"            # acquisition software's image-quality warning
-KEY_PIXEL_SIZE = "XPIXSZ"          # [um] unbinned pixel size (ASI585MM: 2.9 um)
-KEY_BINNING = "XBINNING"
-KEY_INSTRUMENT = "INSTRUME"        # camera model, see CAMERA_WAVELENGTH_UM
+# --- FITS header keywords, source detection, saturation: optical_pointing_lib ---
 
 # --- ECSV pointing log ---
 COL_TIMESTAMP = "timestamp"        # [s] unix time, UTC
@@ -213,33 +203,13 @@ UNIX_TIME_MIN_S = 1.0e9            # numeric timestamps above this are unix seco
 UNIX_TIME_MIN_MS = 1.0e12          # ... above this, unix milliseconds
 SECONDS_PER_DAY = 86400.0
 
-# --- Source detection / Gaussian fit ---
-SMOOTH_SIGMA_PIX = 2.0             # [pix] smoothing before peak search
-BACKGROUND_SIGMA_PIX = 15.0        # [pix] smoothing for the local background; must be
-                                   # clearly larger than the source, smaller than sky structure
-MAX_CANDIDATES = 10                # peaks tried per image, most significant first
-MIN_SOURCE_SIGMA_PIX = 0.7         # [pix] narrower fits are hot pixels / cosmic rays
-MIN_AMPLITUDE_SNR = 5.0            # fitted amplitude / its fit error
-DETECTION_SNR_MIN = 5.0            # peak / robust noise in the smoothed image
-FIT_HALF_BOX_PIX = 20              # [pix] half size of the fit cutout
-INITIAL_SIGMA_PIX = 3.0            # [pix] initial Gaussian sigma
-FIT_MAXFEV = 5000
-MAD_TO_SIGMA = 1.4826
-
-# --- Saturated sources (--saturation-level overrides the threshold) ---
-SATURATION_THRESHOLD_FRACTION = 0.98  # of the integer full scale (250 of 255): pixels at or
-                                      # above are excluded from the fit (non-linear near the top)
-MIN_SATURATED_PIXELS = 4           # smaller saturated groups (hot pixels): still excluded from
-                                   # the fit, but no saturated-area centroid
-SATURATED_BOX_FACTOR = 3.0         # fit half box >= factor x radius of the saturated area
-SATURATED_AMPLITUDE_GUESS = 2.0    # initial amplitude = factor x (threshold - background)
-
 # --- Camera model (placeholders: set to your camera!) ---
 DEFAULT_PIXEL_SCALE_ARCSEC = 1.0   # [arcsec/pix] of the binned image
 DEFAULT_ROTATION_DEG = 0.0         # [deg] rotation of pixel axes w.r.t. (dAz cosEl, dEl)
-PLATE_FIT_MODES = ("none", "shift", "similarity", "affine")
-MIN_POINTS_PLATE_FIT = {"shift": 1, "similarity": 2, "affine": 3}
-N_PARAMS_PLATE_FIT = {"shift": 2, "similarity": 4, "affine": 6}
+PLATE_FIT_MODES = ("none", "shift", "rotation", "similarity", "affine")
+MIN_POINTS_PLATE_FIT = {"shift": 1, "rotation": 2, "similarity": 2, "affine": 3}
+N_PARAMS_PLATE_FIT = {"shift": 2, "rotation": 3, "similarity": 4, "affine": 6}
+FOCAL_LENGTH_SEPARATOR = "="       # --focal-length CAMERA=MM (CAMERA: part of INSTRUME)
 # azimuth zero = logged - true azimuth [deg]
 AZ_ZERO_RANGE_DEG = (-10.0, 10.0)  # search range of --fit-az-zero
 AZ_ZERO_GRID_STEP_DEG = 0.1        # coarse search, refined around the best value
@@ -283,33 +253,6 @@ UM_PER_MM = 1000.0
 # =============================================================================
 # Data classes
 # =============================================================================
-
-@dataclass
-class Detection:
-    """2D Gaussian fit result in pixel coordinates."""
-    ok: bool = False
-    x: float = np.nan
-    y: float = np.nan
-    x_err: float = np.nan
-    y_err: float = np.nan
-    sigma_x: float = np.nan
-    sigma_y: float = np.nan
-    amplitude: float = np.nan
-    snr: float = np.nan
-    fit_half_box: int = 0          # [pix] half size of the fit cutout actually used
-    n_saturated: int = 0           # pixels of the saturated area of the source (0: none)
-    sat_x: float = np.nan          # centroid of the saturated area (cross-check)
-    sat_y: float = np.nan
-
-
-@dataclass
-class SaturationMap:
-    """Saturated pixels of one image and their connected areas."""
-    threshold: float               # [ADU] pixels >= threshold are saturated
-    mask: np.ndarray               # bool, True = saturated
-    labels: np.ndarray             # connected-area number per pixel, 0 = not saturated
-    sizes: np.ndarray              # pixels per area number
-
 
 @dataclass
 class Refraction:
@@ -380,54 +323,8 @@ class RunResult:
 
 
 # =============================================================================
-# Script log
-# =============================================================================
-
-def log_script_start(logfname):
-    """Log the command line (UTC time stamp) to logfname (appended) and the terminal."""
-    logger = logging.getLogger(os.path.splitext(os.path.basename(sys.argv[0]))[0])
-    logger.setLevel(logging.INFO)
-    file_formatter = logging.Formatter(LOG_FORMAT_FILE, LOG_DATE_FORMAT)
-    file_formatter.converter = time.gmtime
-    file_handler = logging.FileHandler(os.path.expanduser(logfname))
-    file_handler.setFormatter(file_formatter)
-    stream_handler = logging.StreamHandler()
-    stream_handler.setFormatter(logging.Formatter(LOG_FORMAT_STREAM))
-    logger.addHandler(file_handler)
-    logger.addHandler(stream_handler)
-
-    logger.info(f"script starts : {os.path.basename(sys.argv[0])} {shlex.join(sys.argv[1:])}")
-    return logger
-
-
-# =============================================================================
 # Directory layout
 # =============================================================================
-
-def camera_slug(camera):
-    """Camera name usable in file names, e.g. 'ZWO ASI585MM Pro' -> 'ZWO_ASI585MM_Pro'."""
-    return re.sub(CAMERA_SLUG_PATTERN, "_", camera).strip("_") or UNKNOWN_CAMERA
-
-
-def camera_selected(camera, selections):
-    """Whether the camera matches one of --camera (case-insensitive substring); all if None."""
-    if not selections:
-        return True
-    return any(selection.lower() in camera.lower() for selection in selections)
-
-
-def group_by_camera(paths):
-    """{camera (INSTRUME): sorted list of FITS paths}; unreadable files are skipped."""
-    groups = {}
-    for path in paths:
-        try:
-            camera = camera_name(read_image_header(path))
-        except Exception as error:  # noqa: BLE001 - astropy raises various errors
-            print(f"WARNING: {path}: cannot read the header ({error}), skipped")
-            continue
-        groups.setdefault(camera, []).append(path)
-    return {camera: sorted(files) for camera, files in groups.items()}
-
 
 def find_runs(args):
     """Return a list of RunPaths, one per (run, camera), sorted by camera, then run.
@@ -437,20 +334,15 @@ def find_runs(args):
     single run.
     """
     data_dir = args.data_dir
-    if os.path.isdir(os.path.join(data_dir, args.image_subdir)):
-        candidates = [data_dir]
-    else:
-        candidates = sorted(glob.glob(os.path.join(data_dir, args.run_pattern)))
     runs = []
-    for run_dir in candidates:
+    for run_dir in run_directories(data_dir, args.run_pattern, args.image_subdir):
         image_dir = os.path.join(run_dir, args.image_subdir)
         hk_dir = os.path.join(run_dir, args.hk_subdir)
         if not (os.path.isdir(image_dir) and os.path.isdir(hk_dir)):
             continue
         run = os.path.basename(os.path.normpath(run_dir))
         hk_files = sorted(glob.glob(os.path.join(hk_dir, args.hk_pattern)))
-        image_files = glob.glob(os.path.join(image_dir, "**", args.fits_pattern),
-                                recursive=True)
+        image_files = find_fits_files(image_dir, args.fits_pattern)
         if not image_files:
             print(f"WARNING: {run}: no {args.fits_pattern} below {image_dir}, skipped")
             continue
@@ -468,226 +360,13 @@ def find_runs(args):
 
 
 # =============================================================================
-# Image I/O and source detection
+# Pixel scale (image I/O and source detection: optical_pointing_lib)
 # =============================================================================
-
-def find_image_hdu(hdul, path):
-    """First HDU with (at least 2D) image data."""
-    for hdu in hdul:
-        if hdu.is_image and hdu.header.get("NAXIS", 0) >= 2:
-            return hdu
-    raise ValueError(f"{path}: no image data")
-
-
-def merged_header(hdul, hdu):
-    """Header of the image HDU, completed by the primary header."""
-    if hdu is hdul[0]:
-        return hdu.header
-    header = hdu.header.copy()
-    header.update(hdul[0].header)
-    return header
-
-
-def integer_full_scale(header):
-    """Largest physical value of integer image data [ADU]; None for float data.
-
-    FITS 8 bit is unsigned; 16/32 bit are signed, unsigned via BZERO (e.g. 32768).
-    """
-    bitpix = int(header.get("BITPIX", -32))
-    if bitpix < 0:
-        return None
-    raw_max = 255 if bitpix == 8 else 2 ** (bitpix - 1) - 1
-    return raw_max * float(header.get("BSCALE", 1.0)) + float(header.get("BZERO", 0.0))
-
-
-def read_image(path):
-    """Return (2D float image, header, integer full scale [ADU] or None)."""
-    with fits.open(path) as hdul:
-        hdu = find_image_hdu(hdul, path)
-        full_scale = integer_full_scale(hdu.header)   # before .data rescales the header
-        data = np.asarray(hdu.data, dtype=float)
-        header = merged_header(hdul, hdu)
-    while data.ndim > 2:   # cube / colour: take the first plane
-        data = data[0]
-    return data, header, full_scale
-
-
-def read_image_header(path):
-    """Header as read_image returns it, without reading the data."""
-    with fits.open(path) as hdul:
-        return merged_header(hdul, find_image_hdu(hdul, path))
-
-
-def saturation_threshold(saturation_level, full_scale):
-    """[ADU] --saturation-level, else a fraction of the full scale; None: not checked."""
-    if saturation_level is not None:
-        return saturation_level
-    if full_scale is None:
-        return None
-    return SATURATION_THRESHOLD_FRACTION * full_scale
-
-
-def saturation_map(data, threshold):
-    """SaturationMap of the image, None if the threshold is unknown or nothing is saturated."""
-    if threshold is None:
-        return None
-    mask = np.isfinite(data) & (data >= threshold)
-    if not np.any(mask):
-        return None
-    labels, _ = label_regions(mask)
-    return SaturationMap(threshold, mask, labels, np.bincount(labels.ravel()))
-
-
-def saturated_area(saturation, ix, iy, half_box):
-    """(xs, ys) pixels of the largest saturated area touching the box around (ix, iy).
-
-    None if there is none with at least MIN_SATURATED_PIXELS pixels.
-    """
-    if saturation is None:
-        return None
-    box = saturation.labels[max(iy - half_box, 0):iy + half_box + 1,
-                            max(ix - half_box, 0):ix + half_box + 1]
-    numbers = np.unique(box[box > 0])
-    if numbers.size == 0:
-        return None
-    best = numbers[np.argmax(saturation.sizes[numbers])]
-    if saturation.sizes[best] < MIN_SATURATED_PIXELS:
-        return None
-    ys, xs = np.nonzero(saturation.labels == best)
-    return xs, ys
-
-
-def camera_name(header):
-    """Camera model from INSTRUME, UNKNOWN_CAMERA if missing."""
-    return str(header.get(KEY_INSTRUMENT, "")).strip() or UNKNOWN_CAMERA
-
-
-def read_time_window(header):
-    """Return (t_beg, t_end) as astropy Time (UTC)."""
-    beg = header.get(KEY_DATE_BEG, header.get(KEY_DATE_OBS))
-    end = header.get(KEY_DATE_END, beg)
-    if beg is None:
-        raise KeyError(f"neither {KEY_DATE_BEG} nor {KEY_DATE_OBS} in header")
-    return Time(beg, scale="utc"), Time(end, scale="utc")
-
-
-def read_header_info(header):
-    """Header values that are recorded alongside the fit results."""
-    return {
-        "object": str(header.get(KEY_OBJECT, "")).strip(),
-        "az_off": float(header.get(KEY_AZ_OFF, np.nan)),
-        "el_off": float(header.get(KEY_EL_OFF, np.nan)),
-        "warning": str(header.get(KEY_WARNING, "")).strip(),
-    }
-
 
 def pixel_scale_from_focal_length(header, focal_length_mm):
     """[arcsec/pix] from header pixel size x binning and the focal length."""
     pixel_size_um = float(header[KEY_PIXEL_SIZE]) * int(header.get(KEY_BINNING, 1))
     return ARCSEC_PER_RAD * pixel_size_um / (focal_length_mm * UM_PER_MM)
-
-
-def robust_std(values):
-    values = values[np.isfinite(values)]
-    return MAD_TO_SIGMA * np.median(np.abs(values - np.median(values)))
-
-
-def gaussian_2d(coords, amplitude, x0, y0, sigma_x, sigma_y, theta, offset, slope_x, slope_y):
-    """Elliptical 2D Gaussian + tilted plane; coords = (x, y) 1D arrays."""
-    x, y = coords
-    cos_t, sin_t = np.cos(theta), np.sin(theta)
-    xr = cos_t * (x - x0) + sin_t * (y - y0)
-    yr = -sin_t * (x - x0) + cos_t * (y - y0)
-    return (offset + slope_x * (x - x0) + slope_y * (y - y0)
-            + amplitude * np.exp(-0.5 * ((xr / sigma_x) ** 2 + (yr / sigma_y) ** 2)))
-
-
-def subtract_local_background(data, smooth_sigma, background_sigma):
-    """Difference of two Gaussian smoothings: keeps compact sources, removes sky structure."""
-    filled = np.where(np.isfinite(data), data, np.nanmedian(data))
-    return gaussian_filter(filled, smooth_sigma) - gaussian_filter(filled, background_sigma)
-
-
-def fit_source(data, ix, iy, peak, snr, half_box, saturation):
-    """2D Gaussian fit around the candidate pixel (ix, iy).
-
-    With a saturated area at the candidate: the box is centred on the area and enlarged
-    to contain the unsaturated wings, saturated pixels are left out of the fit and the
-    area centroid is kept as a cross-check.
-    """
-    area = saturated_area(saturation, ix, iy, half_box)
-    sigma_guess = INITIAL_SIGMA_PIX
-    saturated = {}
-    if area is not None:
-        xs, ys = area
-        sat_x, sat_y = xs.mean(), ys.mean()
-        radius = np.max(np.hypot(xs - sat_x, ys - sat_y)) + 0.5
-        half_box = max(half_box, int(np.ceil(SATURATED_BOX_FACTOR * radius)))
-        ix, iy = int(round(sat_x)), int(round(sat_y))
-        sigma_guess = max(sigma_guess, radius)
-        saturated = {"n_saturated": int(xs.size), "sat_x": sat_x, "sat_y": sat_y}
-    common = {"snr": snr, "fit_half_box": half_box, **saturated}
-
-    y_lo, y_hi = max(iy - half_box, 0), min(iy + half_box + 1, data.shape[0])
-    x_lo, x_hi = max(ix - half_box, 0), min(ix + half_box + 1, data.shape[1])
-    cutout = data[y_lo:y_hi, x_lo:x_hi]
-    yy, xx = np.mgrid[y_lo:y_hi, x_lo:x_hi]
-    good = np.isfinite(cutout)
-    if saturation is not None:   # also other saturated pixels (hot pixels, other sources)
-        good &= ~saturation.mask[y_lo:y_hi, x_lo:x_hi]
-
-    offset = np.nanmedian(cutout)
-    amplitude = max(np.nan_to_num(data[iy, ix] - offset), peak)
-    if area is not None:
-        amplitude = SATURATED_AMPLITUDE_GUESS * (saturation.threshold - offset)
-    p0 = [amplitude, ix, iy, sigma_guess, sigma_guess, 0.0, offset, 0.0, 0.0]
-    try:
-        popt, pcov = curve_fit(gaussian_2d, (xx[good], yy[good]), cutout[good],
-                               p0=p0, maxfev=FIT_MAXFEV)
-    except (RuntimeError, ValueError, TypeError):
-        return Detection(**common)
-    if not np.all(np.isfinite(pcov)):
-        return Detection(**common)
-
-    perr = np.sqrt(np.diag(pcov))
-    amplitude, x0, y0 = popt[:3]
-    sigma_x, sigma_y = np.abs(popt[3:5])
-    inside = (x_lo <= x0 < x_hi) and (y_lo <= y0 < y_hi)
-    size_ok = (MIN_SOURCE_SIGMA_PIX < min(sigma_x, sigma_y)
-               and max(sigma_x, sigma_y) < half_box)
-    significant = amplitude > MIN_AMPLITUDE_SNR * perr[0]
-    return Detection(ok=bool(inside and size_ok and significant), x=x0, y=y0,
-                     x_err=perr[1], y_err=perr[2], sigma_x=sigma_x, sigma_y=sigma_y,
-                     amplitude=amplitude, **common)
-
-
-def detect_source(data, smooth_sigma, background_sigma, half_box, snr_min, threshold):
-    """Most significant compact peak above the local background with a sane Gaussian fit.
-
-    threshold [ADU]: saturation level (None: saturation not checked).
-    """
-    saturation = saturation_map(data, threshold)
-    filtered = subtract_local_background(data, smooth_sigma, background_sigma)
-    noise = robust_std(filtered)
-    first_snr = np.nan
-    for _ in range(MAX_CANDIDATES):
-        iy, ix = np.unravel_index(np.argmax(filtered), filtered.shape)
-        peak = filtered[iy, ix]
-        if not np.isfinite(peak) or peak <= 0:
-            break
-        snr = peak / noise if noise > 0 else np.inf
-        if np.isnan(first_snr):
-            first_snr = snr
-        if snr < snr_min:
-            break
-        detection = fit_source(data, ix, iy, peak, snr, half_box, saturation)
-        if detection.ok:
-            return detection
-        # not a source (hot pixel, sky structure): exclude its surroundings, try the next
-        exclude = detection.fit_half_box
-        filtered[max(iy - exclude, 0):iy + exclude + 1,
-                 max(ix - exclude, 0):ix + exclude + 1] = -np.inf
-    return Detection(snr=first_snr)
 
 
 # =============================================================================
@@ -818,16 +497,6 @@ def az_el_difference(az_deg, el_deg, az_ref_deg, el_ref_deg):
     return d_xi, d_eta
 
 
-def is_solar_system_body(name, obstime, location, ephemeris):
-    """Whether astropy get_body knows the name (other errors, e.g. download, are raised)."""
-    try:
-        with solar_system_ephemeris.set(ephemeris):
-            get_body(name, obstime, location)
-    except KeyError:
-        return False
-    return True
-
-
 def choose_source(args, infos, obstime, location):
     """Source from the header OBJECT. Returns (body or None for --radec, label, notes).
 
@@ -913,14 +582,45 @@ def offset_error(affine, x_err, y_err):
     return xi_err, eta_err
 
 
+def parse_focal_lengths(entries):
+    """--focal-length entries -> list of (camera selection or None for all, mm).
+
+    Raises ValueError for entries that are neither MM nor CAMERA=MM.
+    """
+    focal_lengths = []
+    for entry in entries or []:
+        camera, separator, value = entry.rpartition(FOCAL_LENGTH_SEPARATOR)
+        focal_lengths.append((camera if separator else None, float(value)))
+    return focal_lengths
+
+
+def focal_length_for(focal_lengths, camera):
+    """[mm] of the camera: first CAMERA=MM whose CAMERA is part of INSTRUME, else the
+    plain MM value, else None (no --focal-length at all).
+
+    Raises ValueError if focal lengths are given, but none fits this camera.
+    """
+    if not focal_lengths:
+        return None
+    for selection, value in focal_lengths:
+        if selection is not None and camera_selected(camera, [selection]):
+            return value
+    for selection, value in focal_lengths:
+        if selection is None:
+            return value
+    raise ValueError(f"no --focal-length for camera '{camera}' "
+                     f"(give CAMERA{FOCAL_LENGTH_SEPARATOR}MM with part of its {KEY_INSTRUMENT})")
+
+
 def fixed_camera_model(args, header, image_shape):
     """Affine from --pixel-scale/--focal-length, --rotation, flips, --boresight."""
     if args.boresight is not None:
         boresight_x, boresight_y = args.boresight
     else:
         boresight_y, boresight_x = (np.array(image_shape) - 1) / 2.0
-    pixel_scale = (pixel_scale_from_focal_length(header, args.focal_length)
-                   if args.focal_length else args.pixel_scale)
+    focal_length = focal_length_for(args.focal_length, camera_name(header))
+    pixel_scale = (pixel_scale_from_focal_length(header, focal_length)
+                   if focal_length else args.pixel_scale)
     return build_affine(pixel_scale, args.rotation, args.flip_x, args.flip_y,
                         boresight_x, boresight_y)
 
@@ -952,9 +652,34 @@ def fit_similarity(x, y, xi, eta):
     return np.column_stack([linear, [c.real, c.imag]])
 
 
+def fit_rotation(base_affine, x, y, xi, eta):
+    """Keep the scale of base_affine, fit rotation and boresight; try both parities.
+
+    xi + i eta = scale * exp(i rotation) * (parity * x + i y) + c. With centred
+    coordinates the best rotation is the argument of sum(conj(z) * w).
+    """
+    scale = np.sqrt(abs(np.linalg.det(base_affine[:, :2])))
+    target = xi + 1j * eta
+    best = None
+    for parity in (1.0, -1.0):
+        pixels = parity * x + 1j * y
+        z, w = pixels - pixels.mean(), target - target.mean()
+        a = scale * np.exp(1j * np.angle(np.sum(np.conj(z) * w)))
+        c = target.mean() - a * pixels.mean()
+        rms = np.sqrt(np.mean(np.abs(a * pixels + c - target) ** 2))
+        if best is None or rms < best[0]:
+            best = (rms, parity, a, c)
+    _, parity, a, c = best
+    linear = np.array([[a.real * parity, -a.imag],
+                       [a.imag * parity, a.real]])
+    return np.column_stack([linear, [c.real, c.imag]])
+
+
 def fit_once(kind, base_affine, x, y, xi, eta):
     if kind == "shift":
         return fit_shift(base_affine, x, y, xi, eta)
+    if kind == "rotation":
+        return fit_rotation(base_affine, x, y, xi, eta)
     if kind == "similarity":
         return fit_similarity(x, y, xi, eta)
     return fit_affine(x, y, xi, eta)
@@ -1026,13 +751,24 @@ def fit_with_clipping(kind, base_affine, points, az_zero, with_az_zero):
     return affine, keep, az_zero, az_zero_err
 
 
+def image_centre_offset(affine, image_shape):
+    """Sky offset (dAz cosEl, dEl) [arcsec] of the image centre from the telescope pointing.
+
+    Comparable between cameras (unlike the boresight pixel, which is in each camera's own
+    pixel frame): the alignment of each camera relative to the telescope axis.
+    """
+    centre_y, centre_x = (np.array(image_shape) - 1) / 2.0
+    xi, eta = pixel_to_offset(affine, centre_x, centre_y)
+    return {"centre_offset_dazcosel_arcsec": xi, "centre_offset_del_arcsec": eta}
+
+
 def camera_model(args, header, image_shape, *points):
     """CameraModel for the chosen --fit-plate / --fit-az-zero mode (points: fit_points)."""
     base = fixed_camera_model(args, header, image_shape)
     fixed = CameraModel(base, "fixed: " + describe_affine(base), args.az_zero,
                         f"{args.az_zero:g} deg (fixed)",
                         {"fit_plate": "none", "az_zero_deg": args.az_zero,
-                         **affine_parameters(base)})
+                         **affine_parameters(base), **image_centre_offset(base, image_shape)})
     if args.fit_plate == "none":
         return fixed
     x, y = points[:2]
@@ -1068,6 +804,7 @@ def camera_model(args, header, image_shape, *points):
         "n_points_used": int(np.sum(keep)), "n_points": n_points,
         "pixel_spread_pix": spread, "fit_rms_arcsec": rms,
         "az_zero_deg": az_zero, **affine_parameters(affine),
+        **image_centre_offset(affine, image_shape),
     }
     if args.fit_az_zero:
         values["az_zero_err_deg"] = az_zero_err
@@ -1688,8 +1425,11 @@ def parse_args():
     scale = parser.add_mutually_exclusive_group()
     scale.add_argument("--pixel-scale", type=float, default=DEFAULT_PIXEL_SCALE_ARCSEC,
                        help="[arcsec/pix] of the (binned) image")
-    scale.add_argument("--focal-length", type=float,
-                       help=f"[mm] compute pixel scale from {KEY_PIXEL_SIZE} x {KEY_BINNING}")
+    scale.add_argument("--focal-length", nargs="+", metavar="[CAMERA=]MM",
+                       help=f"[mm] compute the pixel scale from {KEY_PIXEL_SIZE} x "
+                            f"{KEY_BINNING} of each camera. MM for all cameras, or one "
+                            f"CAMERA=MM per camera with CAMERA a part of {KEY_INSTRUMENT} "
+                            "(case-insensitive), e.g. ASI585=660 ASI294=500")
     parser.add_argument("--rotation", type=float, default=DEFAULT_ROTATION_DEG, help="[deg]")
     parser.add_argument("--flip-x", action="store_true", help="x pixel axis points to -Az")
     parser.add_argument("--flip-y", action="store_true", help="y pixel axis points to -El")
@@ -1697,8 +1437,10 @@ def parse_args():
                         help="boresight pixel (default: image centre)")
     parser.add_argument("--fit-plate", choices=PLATE_FIT_MODES, default="none",
                         help="camera model from the data: shift = boresight only (scale, "
-                             "rotation, flips from options); similarity = scale, rotation, "
-                             "boresight (mirror detected); affine = full 6-parameter fit")
+                             "rotation, flips from options); rotation = rotation, boresight "
+                             "(mirror detected; scale from --focal-length or --pixel-scale); "
+                             "similarity = scale, rotation, boresight (mirror detected; "
+                             "--focal-length ignored); affine = full 6-parameter fit")
     az_zero = parser.add_mutually_exclusive_group()
     az_zero.add_argument("--az-zero", type=float, default=0.0,
                          help="[deg] known azimuth zero error, logged - true azimuth (default 0)")
@@ -1733,7 +1475,15 @@ def parse_args():
                         help=f"log file, appended (default {DEFAULT_LOGFNAME})")
     args = parser.parse_args()
     if args.fit_az_zero and args.fit_plate == "none":
-        parser.error("--fit-az-zero needs --fit-plate shift, similarity or affine")
+        parser.error("--fit-az-zero needs --fit-plate shift, rotation, similarity or affine")
+    try:
+        args.focal_length = parse_focal_lengths(args.focal_length)
+    except ValueError:
+        parser.error(f"--focal-length: give MM or CAMERA{FOCAL_LENGTH_SEPARATOR}MM, "
+                     f"got {args.focal_length}")
+    if args.focal_length and args.fit_plate in ("similarity", "affine"):
+        print(f"WARNING: --fit-plate {args.fit_plate} fits the scale: --focal-length is only "
+              f"used for the start values; use --fit-plate rotation to keep it")
     if args.refraction == "hk":
         # TODO: read the weather once the format of the housekeeping file is known
         parser.error("--refraction hk is not implemented yet (weather file format unknown)")
