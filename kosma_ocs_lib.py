@@ -193,17 +193,19 @@ def setup_ocs(use_roof_mount=False, use_local_dev=False, certificates_path=None,
             logger.info("Using OCS connection (local development)")
             ocs_host = "127.0.0.1"
             ocs_port = 5600
+            tcs_direct = False
         else:
             logger.info("Using OCS connection at the observatory")
-            # TODO: placeholder, replace with the actual OCS host and port
-            ocs_host = "ocs.example.invalid"
+            ocs_host = "10.10.50.167"
             ocs_port = 5600
+            tcs_direct = True
         print(f"Using certificates path: {certificates_path}")
         ocs = observatory_control_system(
             url=f"https://{ocs_host}:{ocs_port}",
             server_cert=f"{certificates_path}/server.cert.pem",
             client_cert=f"{certificates_path}/client.cert.pem",
             client_key=f"{certificates_path}/client.key.pem",
+            tcs_direct=tcs_direct,
         )
     return ocs
 
