@@ -16,7 +16,12 @@ cameras; --focal-length uses the pixel size and binning of each camera's header.
 
 For every image of a run:
   1. subtract the local background, take the most significant compact peak and fit a
-     2D Gaussian + tilted plane -> pixel centroid (x, y)
+     2D Gaussian + tilted plane -> pixel centroid (x, y).
+     Saturated sources (e.g. Jupiter): pixels at or above the saturation level
+     (--saturation-level, default 98 % of the integer full scale, 250 for 8 bit) are
+     left out, so the Gaussian is fitted to the unsaturated wings, in a fit box enlarged
+     to the size of the saturated area. As a model-free cross-check, the centroid of the
+     saturated area is recorded (sat_x_pix, sat_y_pix) and compared with the fit.
   2. read the acquisition window [DATE-BEG, DATE-END] from the header. The true
      exposure (~1 ms) happened somewhere inside this window, so the window is
      treated as a time uncertainty.
@@ -81,6 +86,7 @@ from astropy.table import Table, vstack  # noqa: E402
 from astropy.time import Time  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 from scipy.ndimage import gaussian_filter  # noqa: E402
+from scipy.ndimage import label as label_regions  # noqa: E402
 from scipy.optimize import curve_fit, minimize_scalar  # noqa: E402
 
 # fyst_site.py is in the repository root, also found if the package is not installed
@@ -137,6 +143,13 @@ SUMMARY_COLUMNS = {                # CSV column: description, in the order of th
     "time_first_image_utc": "UTC of the first image (centre of DATE-BEG..DATE-END)",
     "n_images": "number of images in the run",
     "n_detected": "images with a good Gaussian fit and inside the pointing log",
+    "n_saturated": "detected images with a saturated core; their centre is fitted to the "
+                   "unsaturated wings (saturated pixels excluded)",
+    "sat_minus_fit_x_mean_pix": "mean of (saturated-area centroid - Gaussian fit) in x over "
+                                "the saturated detected images (cross-check, ~0 expected)",
+    "sat_minus_fit_x_std_pix": "std of the same",
+    "sat_minus_fit_y_mean_pix": "mean of (saturated-area centroid - Gaussian fit) in y",
+    "sat_minus_fit_y_std_pix": "std of the same",
     "az_off_deg": "AZ_OFF in the FITS headers (distinct values), added to the source Az "
                   "without cos El when commanding",
     "el_off_deg": "EL_OFF in the FITS headers (distinct values), added to the source El",
@@ -213,6 +226,14 @@ INITIAL_SIGMA_PIX = 3.0            # [pix] initial Gaussian sigma
 FIT_MAXFEV = 5000
 MAD_TO_SIGMA = 1.4826
 
+# --- Saturated sources (--saturation-level overrides the threshold) ---
+SATURATION_THRESHOLD_FRACTION = 0.98  # of the integer full scale (250 of 255): pixels at or
+                                      # above are excluded from the fit (non-linear near the top)
+MIN_SATURATED_PIXELS = 4           # smaller saturated groups (hot pixels): still excluded from
+                                   # the fit, but no saturated-area centroid
+SATURATED_BOX_FACTOR = 3.0         # fit half box >= factor x radius of the saturated area
+SATURATED_AMPLITUDE_GUESS = 2.0    # initial amplitude = factor x (threshold - background)
+
 # --- Camera model (placeholders: set to your camera!) ---
 DEFAULT_PIXEL_SCALE_ARCSEC = 1.0   # [arcsec/pix] of the binned image
 DEFAULT_ROTATION_DEG = 0.0         # [deg] rotation of pixel axes w.r.t. (dAz cosEl, dEl)
@@ -240,6 +261,7 @@ TIME_MARKER_AREA = 20              # [pt^2]
 COLOR_MEASURED = "#1f77b4"
 COLOR_EXPECTED = "#d95f02"
 COLOR_RESIDUAL = "#444444"
+COLOR_SATURATED = "#009E73"        # saturated-area centroid in the cutouts
 COLOR_ZERO_LINE = "0.6"
 MARKER_SIZE = 4
 # runs on the last page: colour changes first, then the marker
@@ -274,6 +296,19 @@ class Detection:
     sigma_y: float = np.nan
     amplitude: float = np.nan
     snr: float = np.nan
+    fit_half_box: int = 0          # [pix] half size of the fit cutout actually used
+    n_saturated: int = 0           # pixels of the saturated area of the source (0: none)
+    sat_x: float = np.nan          # centroid of the saturated area (cross-check)
+    sat_y: float = np.nan
+
+
+@dataclass
+class SaturationMap:
+    """Saturated pixels of one image and their connected areas."""
+    threshold: float               # [ADU] pixels >= threshold are saturated
+    mask: np.ndarray               # bool, True = saturated
+    labels: np.ndarray             # connected-area number per pixel, 0 = not saturated
+    sizes: np.ndarray              # pixels per area number
 
 
 @dataclass
@@ -436,35 +471,90 @@ def find_runs(args):
 # Image I/O and source detection
 # =============================================================================
 
+def find_image_hdu(hdul, path):
+    """First HDU with (at least 2D) image data."""
+    for hdu in hdul:
+        if hdu.is_image and hdu.header.get("NAXIS", 0) >= 2:
+            return hdu
+    raise ValueError(f"{path}: no image data")
+
+
+def merged_header(hdul, hdu):
+    """Header of the image HDU, completed by the primary header."""
+    if hdu is hdul[0]:
+        return hdu.header
+    header = hdu.header.copy()
+    header.update(hdul[0].header)
+    return header
+
+
+def integer_full_scale(header):
+    """Largest physical value of integer image data [ADU]; None for float data.
+
+    FITS 8 bit is unsigned; 16/32 bit are signed, unsigned via BZERO (e.g. 32768).
+    """
+    bitpix = int(header.get("BITPIX", -32))
+    if bitpix < 0:
+        return None
+    raw_max = 255 if bitpix == 8 else 2 ** (bitpix - 1) - 1
+    return raw_max * float(header.get("BSCALE", 1.0)) + float(header.get("BZERO", 0.0))
+
+
 def read_image(path):
-    """Return (2D float image, header). Uses the first HDU with data."""
+    """Return (2D float image, header, integer full scale [ADU] or None)."""
     with fits.open(path) as hdul:
-        header = hdul[0].header
-        for hdu in hdul:
-            if hdu.data is not None and hdu.data.ndim >= 2:
-                data = np.asarray(hdu.data, dtype=float)
-                if hdu is not hdul[0]:
-                    header = hdu.header.copy()
-                    header.update(hdul[0].header)
-                break
-        else:
-            raise ValueError(f"{path}: no image data")
+        hdu = find_image_hdu(hdul, path)
+        full_scale = integer_full_scale(hdu.header)   # before .data rescales the header
+        data = np.asarray(hdu.data, dtype=float)
+        header = merged_header(hdul, hdu)
     while data.ndim > 2:   # cube / colour: take the first plane
         data = data[0]
-    return data, header
+    return data, header, full_scale
 
 
 def read_image_header(path):
     """Header as read_image returns it, without reading the data."""
     with fits.open(path) as hdul:
-        for hdu in hdul:
-            if hdu.is_image and hdu.header.get("NAXIS", 0) >= 2:
-                if hdu is hdul[0]:
-                    return hdu.header
-                header = hdu.header.copy()
-                header.update(hdul[0].header)
-                return header
-    raise ValueError(f"{path}: no image data")
+        return merged_header(hdul, find_image_hdu(hdul, path))
+
+
+def saturation_threshold(saturation_level, full_scale):
+    """[ADU] --saturation-level, else a fraction of the full scale; None: not checked."""
+    if saturation_level is not None:
+        return saturation_level
+    if full_scale is None:
+        return None
+    return SATURATION_THRESHOLD_FRACTION * full_scale
+
+
+def saturation_map(data, threshold):
+    """SaturationMap of the image, None if the threshold is unknown or nothing is saturated."""
+    if threshold is None:
+        return None
+    mask = np.isfinite(data) & (data >= threshold)
+    if not np.any(mask):
+        return None
+    labels, _ = label_regions(mask)
+    return SaturationMap(threshold, mask, labels, np.bincount(labels.ravel()))
+
+
+def saturated_area(saturation, ix, iy, half_box):
+    """(xs, ys) pixels of the largest saturated area touching the box around (ix, iy).
+
+    None if there is none with at least MIN_SATURATED_PIXELS pixels.
+    """
+    if saturation is None:
+        return None
+    box = saturation.labels[max(iy - half_box, 0):iy + half_box + 1,
+                            max(ix - half_box, 0):ix + half_box + 1]
+    numbers = np.unique(box[box > 0])
+    if numbers.size == 0:
+        return None
+    best = numbers[np.argmax(saturation.sizes[numbers])]
+    if saturation.sizes[best] < MIN_SATURATED_PIXELS:
+        return None
+    ys, xs = np.nonzero(saturation.labels == best)
+    return xs, ys
 
 
 def camera_name(header):
@@ -518,24 +608,46 @@ def subtract_local_background(data, smooth_sigma, background_sigma):
     return gaussian_filter(filled, smooth_sigma) - gaussian_filter(filled, background_sigma)
 
 
-def fit_source(data, ix, iy, peak, snr, half_box):
-    """2D Gaussian fit around the candidate pixel (ix, iy)."""
+def fit_source(data, ix, iy, peak, snr, half_box, saturation):
+    """2D Gaussian fit around the candidate pixel (ix, iy).
+
+    With a saturated area at the candidate: the box is centred on the area and enlarged
+    to contain the unsaturated wings, saturated pixels are left out of the fit and the
+    area centroid is kept as a cross-check.
+    """
+    area = saturated_area(saturation, ix, iy, half_box)
+    sigma_guess = INITIAL_SIGMA_PIX
+    saturated = {}
+    if area is not None:
+        xs, ys = area
+        sat_x, sat_y = xs.mean(), ys.mean()
+        radius = np.max(np.hypot(xs - sat_x, ys - sat_y)) + 0.5
+        half_box = max(half_box, int(np.ceil(SATURATED_BOX_FACTOR * radius)))
+        ix, iy = int(round(sat_x)), int(round(sat_y))
+        sigma_guess = max(sigma_guess, radius)
+        saturated = {"n_saturated": int(xs.size), "sat_x": sat_x, "sat_y": sat_y}
+    common = {"snr": snr, "fit_half_box": half_box, **saturated}
+
     y_lo, y_hi = max(iy - half_box, 0), min(iy + half_box + 1, data.shape[0])
     x_lo, x_hi = max(ix - half_box, 0), min(ix + half_box + 1, data.shape[1])
     cutout = data[y_lo:y_hi, x_lo:x_hi]
     yy, xx = np.mgrid[y_lo:y_hi, x_lo:x_hi]
     good = np.isfinite(cutout)
+    if saturation is not None:   # also other saturated pixels (hot pixels, other sources)
+        good &= ~saturation.mask[y_lo:y_hi, x_lo:x_hi]
 
     offset = np.nanmedian(cutout)
     amplitude = max(np.nan_to_num(data[iy, ix] - offset), peak)
-    p0 = [amplitude, ix, iy, INITIAL_SIGMA_PIX, INITIAL_SIGMA_PIX, 0.0, offset, 0.0, 0.0]
+    if area is not None:
+        amplitude = SATURATED_AMPLITUDE_GUESS * (saturation.threshold - offset)
+    p0 = [amplitude, ix, iy, sigma_guess, sigma_guess, 0.0, offset, 0.0, 0.0]
     try:
         popt, pcov = curve_fit(gaussian_2d, (xx[good], yy[good]), cutout[good],
                                p0=p0, maxfev=FIT_MAXFEV)
     except (RuntimeError, ValueError, TypeError):
-        return Detection(snr=snr)
+        return Detection(**common)
     if not np.all(np.isfinite(pcov)):
-        return Detection(snr=snr)
+        return Detection(**common)
 
     perr = np.sqrt(np.diag(pcov))
     amplitude, x0, y0 = popt[:3]
@@ -546,11 +658,15 @@ def fit_source(data, ix, iy, peak, snr, half_box):
     significant = amplitude > MIN_AMPLITUDE_SNR * perr[0]
     return Detection(ok=bool(inside and size_ok and significant), x=x0, y=y0,
                      x_err=perr[1], y_err=perr[2], sigma_x=sigma_x, sigma_y=sigma_y,
-                     amplitude=amplitude, snr=snr)
+                     amplitude=amplitude, **common)
 
 
-def detect_source(data, smooth_sigma, background_sigma, half_box, snr_min):
-    """Most significant compact peak above the local background with a sane Gaussian fit."""
+def detect_source(data, smooth_sigma, background_sigma, half_box, snr_min, threshold):
+    """Most significant compact peak above the local background with a sane Gaussian fit.
+
+    threshold [ADU]: saturation level (None: saturation not checked).
+    """
+    saturation = saturation_map(data, threshold)
     filtered = subtract_local_background(data, smooth_sigma, background_sigma)
     noise = robust_std(filtered)
     first_snr = np.nan
@@ -564,12 +680,13 @@ def detect_source(data, smooth_sigma, background_sigma, half_box, snr_min):
             first_snr = snr
         if snr < snr_min:
             break
-        detection = fit_source(data, ix, iy, peak, snr, half_box)
+        detection = fit_source(data, ix, iy, peak, snr, half_box, saturation)
         if detection.ok:
             return detection
         # not a source (hot pixel, sky structure): exclude its surroundings, try the next
-        filtered[max(iy - half_box, 0):iy + half_box + 1,
-                 max(ix - half_box, 0):ix + half_box + 1] = -np.inf
+        exclude = detection.fit_half_box
+        filtered[max(iy - exclude, 0):iy + exclude + 1,
+                 max(ix - exclude, 0):ix + exclude + 1] = -np.inf
     return Detection(snr=first_snr)
 
 
@@ -981,16 +1098,22 @@ def measure_run(run, args, location):
     # --- images: detection + time windows ---
     images, detections, t_begs, t_ends, infos = [], [], [], [], []
     first_header, image_shape = None, None
+    thresholds = []
     for path in files:
-        data, header = read_image(path)
+        data, header, full_scale = read_image(path)
         if first_header is None:
             first_header, image_shape = header, data.shape
         t_beg, t_end = read_time_window(header)
         info = read_header_info(header)
+        threshold = saturation_threshold(args.saturation_level, full_scale)
         detection = detect_source(data, SMOOTH_SIGMA_PIX, args.background_sigma,
-                                  args.fit_half_box, args.snr_min)
+                                  args.fit_half_box, args.snr_min, threshold)
         status = (f"x={detection.x:.2f} y={detection.y:.2f}" if detection.ok
                   else "no detection")
+        if detection.n_saturated:
+            status += (f"  saturated {detection.n_saturated} px, area centroid - fit "
+                       f"({detection.sat_x - detection.x:+.2f}, "
+                       f"{detection.sat_y - detection.y:+.2f}) px")
         print(f"  {os.path.relpath(path, run.image_dir)}: {t_beg.isot} .. {t_end.isot}  {status}"
               f"  (snr {detection.snr:.1f}){'  [header warning]' if info['warning'] else ''}")
         if args.cutouts:
@@ -999,8 +1122,17 @@ def measure_run(run, args, location):
         t_begs.append(t_beg)
         t_ends.append(t_end)
         infos.append(info)
+        thresholds.append(np.nan if threshold is None else threshold)
 
     body, source_label, notes = choose_source(args, infos, t_begs[0], location)
+    thresholds = np.array(thresholds)
+    if not np.all(np.isfinite(thresholds)):
+        notes.append("float image data: saturation not checked in some images, "
+                     "give --saturation-level")
+    n_saturated = sum(1 for d in detections if d.ok and d.n_saturated)
+    if n_saturated:
+        notes.append(f"{n_saturated} image(s) saturated: centre fitted to the unsaturated "
+                     f"wings (pixels >= {format_values(thresholds)} ADU excluded)")
     print(f"  source: {source_label}")
     refraction, refraction_text = choose_refraction(args.refraction, first_header)
     print(f"  refraction: {refraction_text}")
@@ -1079,6 +1211,12 @@ def measure_run(run, args, location):
     results["x_err_pix"], results["y_err_pix"] = det_x_err, det_y_err
     results["sigma_x_pix"] = [d.sigma_x for d in detections]
     results["sigma_y_pix"] = [d.sigma_y for d in detections]
+    results["saturation_adu"] = thresholds            # NaN: not checked
+    results["n_saturated_pix"] = [d.n_saturated for d in detections]
+    results["sat_x_pix"] = [d.sat_x for d in detections]   # saturated-area centroid
+    results["sat_y_pix"] = [d.sat_y for d in detections]
+    results["sat_minus_fit_x_pix"] = column(results, "sat_x_pix") - det_x
+    results["sat_minus_fit_y_pix"] = column(results, "sat_y_pix") - det_y
     results["tel_az_deg"], results["tel_el_deg"] = tel_az[:, mid], tel_el[:, mid]
     results["src_az_deg"], results["src_el_deg"] = src_az[:, mid], src_el[:, mid]
     results["cmd_az_deg"], results["cmd_el_deg"] = cmd_az, cmd_el
@@ -1169,6 +1307,12 @@ def summary_row(run_result):
         values = column(results, key)
         mean, std = mean_std(values[ok] if only_detected else values)
         row[f"{name}_mean_arcsec"], row[f"{name}_std_arcsec"] = mean, std
+    saturated = ok & (column(results, "n_saturated_pix") > 0)
+    row["n_saturated"] = int(np.sum(saturated))
+    for axis in ("x", "y"):
+        name = f"sat_minus_fit_{axis}"
+        mean, std = mean_std(column(results, f"{name}_pix")[saturated])
+        row[f"{name}_mean_pix"], row[f"{name}_std_pix"] = mean, std
     return {key: f"{value:.7g}" if isinstance(value, float) else value
             for key, value in row.items()}
 
@@ -1260,11 +1404,25 @@ def format_values(values, max_items=6):
     return text + (" ..." if unique.size > max_items else "") if unique.size else "-"
 
 
+def saturation_summary(results, ok):
+    """Summary line of the saturated detections and the area-centroid cross-check."""
+    saturated = ok & (column(results, "n_saturated_pix") > 0)
+    if not np.any(saturated):
+        return "saturated         : none"
+    parts = []
+    for axis in ("x", "y"):
+        mean, std = mean_std(column(results, f"sat_minus_fit_{axis}_pix")[saturated])
+        parts.append(f"{axis} {mean:+.2f}+-{std:.2f}")
+    return (f"saturated         : {np.sum(saturated)}; area centroid - fit [pix]: "
+            + ", ".join(parts))
+
+
 def draw_summary_text(ax, run_result):
     results = run_result.results
     ok = np.asarray(results["detected"], dtype=bool)
     lines = [
         f"images            : {len(results)}  (detected {np.sum(ok)})",
+        saturation_summary(results, ok),
         f"{KEY_AZ_OFF} [deg]      : {format_values(column(results, 'az_off_deg'))}",
         f"{KEY_EL_OFF} [deg]      : {format_values(column(results, 'el_off_deg'))}",
         f"refraction        : {results.meta['refraction']}",
@@ -1476,7 +1634,11 @@ def plot_cutout(data, detection, expected_x, expected_y, title, path):
             mfc="none", color=COLOR_EXPECTED, ms=8)
     if detection.ok:
         ax.plot(detection.x, detection.y, "+", color=COLOR_MEASURED, ms=14, mew=2,
-                label="Gaussian fit")
+                label="Gaussian fit" + (" (unsaturated wings)" if detection.n_saturated
+                                        else ""))
+    if detection.n_saturated:
+        ax.plot(detection.sat_x, detection.sat_y, "x", color=COLOR_SATURATED, ms=10, mew=2,
+                label=f"saturated-area centroid ({detection.n_saturated} px)")
     ax.set_xlim(x_lo - 0.5, x_hi - 0.5)
     ax.set_ylim(y_lo - 0.5, y_hi - 0.5)
     ax.set_xlabel("x [pix]")
@@ -1558,7 +1720,13 @@ def parse_args():
                         help="[pix] smoothing for the local background; clearly larger than "
                              "the source, smaller than the sky structure "
                              f"(default {BACKGROUND_SIGMA_PIX:g})")
-    parser.add_argument("--fit-half-box", type=int, default=FIT_HALF_BOX_PIX)
+    parser.add_argument("--fit-half-box", type=int, default=FIT_HALF_BOX_PIX,
+                        help="[pix] half size of the fit cutout; enlarged automatically for "
+                             "saturated sources")
+    parser.add_argument("--saturation-level", type=float, metavar="ADU",
+                        help="pixels at or above are saturated and left out of the fit "
+                             f"(default: {SATURATION_THRESHOLD_FRACTION:g} x the full scale "
+                             "of integer data, e.g. 250 for 8 bit; float data: not checked)")
     parser.add_argument("--cutouts", action="store_true",
                         help="also save a cutout PNG per image (out_dir/<run>/cutouts/)")
     parser.add_argument("--logfname", default=DEFAULT_LOGFNAME,
