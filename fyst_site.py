@@ -2,6 +2,7 @@
 
 Same values as fystplan/lib/FYST.py (fyst-scheduler). Needs only astropy (not ocs), so that
 the offline scripts in utils/ can use it.
+A copy is in pointing-camera-control-system/tools/analysis/fyst_site.py; keep them in step.
 
 The translator itself takes the location from the TCS (ocs.earth_location), not from here.
 """
