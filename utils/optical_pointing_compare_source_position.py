@@ -1398,9 +1398,9 @@ def parse_args():
     parser.add_argument("data_dir", help="folder containing the run directories")
     parser.add_argument("--run-pattern", default=DEFAULT_RUN_PATTERN,
                         help="glob for run directories inside data_dir (e.g. 'mars_*')")
-    parser.add_argument("--exclude-run", action="append", metavar="PATTERN",
-                        help="leave out run directories whose name matches PATTERN (glob, "
-                             "e.g. 'mars_1234' or 'jupiter_*'); repeat for several")
+    parser.add_argument("--exclude-run", action="extend", nargs="+", metavar="PATTERN",
+                        help="leave out run directories whose name matches a PATTERN (glob, "
+                             "e.g. mars_1234 'jupiter_*'); several patterns allowed")
     parser.add_argument("--image-subdir", default=DEFAULT_IMAGE_SUBDIR)
     parser.add_argument("--hk-subdir", default=DEFAULT_HK_SUBDIR)
     parser.add_argument("--fits-pattern", default=DEFAULT_FITS_PATTERN,
