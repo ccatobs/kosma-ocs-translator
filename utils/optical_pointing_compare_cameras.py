@@ -95,9 +95,9 @@ OVERLAY_CMAP = "inferno"           # smaller field of view, drawn over the large
 OVERLAY_ALPHA = 0.6
 CAMERA_COLORS = ("#0072B2", "#D55E00")  # camera a, camera b (FOV outlines, contours, bars)
 SOURCE_MARKER_COLOR = "#00FF00"
-SOURCE_MARKER_GAP_FRACTION = 0.1   # inner end of the four bars, fraction of the axis span
+SOURCE_MARKER_GAP_FRACTION = 0.05   # inner end of the four bars, fraction of the axis span
                                    # (zoom: 30" from the source, outside Jupiter's disk)
-SOURCE_MARKER_OUTER_FRACTION = 0.18  # outer end of the four bars, fraction of the axis span
+SOURCE_MARKER_OUTER_FRACTION = 0.1  # outer end of the four bars, fraction of the axis span
 SOURCE_MARKER_WIDTH = 1.5          # [pt] line width of the bars
 BAR_HEIGHT = 0.35                  # timing page, per camera, in units of one pair
 TIME_LABEL_FORMAT = "%H:%M:%S"
