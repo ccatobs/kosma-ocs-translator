@@ -95,6 +95,10 @@ OVERLAY_CMAP = "inferno"           # smaller field of view, drawn over the large
 OVERLAY_ALPHA = 0.6
 CAMERA_COLORS = ("#0072B2", "#D55E00")  # camera a, camera b (FOV outlines, contours, bars)
 SOURCE_MARKER_COLOR = "#00FF00"
+SOURCE_MARKER_GAP_FRACTION = 0.1   # inner end of the four bars, fraction of the axis span
+                                   # (zoom: 30" from the source, outside Jupiter's disk)
+SOURCE_MARKER_OUTER_FRACTION = 0.18  # outer end of the four bars, fraction of the axis span
+SOURCE_MARKER_WIDTH = 1.5          # [pt] line width of the bars
 BAR_HEIGHT = 0.35                  # timing page, per camera, in units of one pair
 TIME_LABEL_FORMAT = "%H:%M:%S"
 
@@ -364,7 +368,18 @@ def style_sky_axes(ax, limits, unit_name):
     ax.set_aspect("equal")
     ax.set_xlabel(f"dAz cos El from source [{unit_name}]")
     ax.set_ylabel(f"dEl from source [{unit_name}]")
-    ax.plot(0.0, 0.0, "+", color=SOURCE_MARKER_COLOR, ms=12, mew=1.5)
+    draw_source_marker(ax, limits)
+
+
+def draw_source_marker(ax, limits):
+    """Four bars pointing at the source at (0, 0), open in the centre so the source stays
+    visible; sizes relative to the axis span."""
+    span = max(np.ptp(limits[0]), np.ptp(limits[1]))
+    inner, outer = SOURCE_MARKER_GAP_FRACTION * span, SOURCE_MARKER_OUTER_FRACTION * span
+    for direction_x, direction_y in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        ax.plot([direction_x * inner, direction_x * outer],
+                [direction_y * inner, direction_y * outer],
+                color=SOURCE_MARKER_COLOR, lw=SOURCE_MARKER_WIDTH, solid_capstyle="butt")
 
 
 def camera_title(measurement):
